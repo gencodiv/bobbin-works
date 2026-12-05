@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 188" role="img" aria-label="Bobbin Works — Half-open shift calendars, IANA DST zones, downtime, and bottleneck detection.">
+  <title>Bobbin Works — Half-open shift calendars, IANA DST zones, downtime, and bottleneck detection.</title>
+  <defs>
+    <pattern id="grid-bobbin-works-light" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E2E8F0" stroke-width="0.75"/>
+    </pattern>
+  </defs>
+  <rect x="1" y="1" width="798" height="186" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="2" y="2" width="796" height="184" rx="13" fill="url(#grid-bobbin-works-light)" opacity="0.55"/>
+  <rect x="1" y="22" width="4" height="144" rx="2" fill="#C2410C"/>
+  <g transform="translate(34, 40) scale(1.48)">
+    
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 13 H54 M10 51 H54" stroke="#0F172A" stroke-width="3.4"/>
+    <path d="M16 13 V51 M48 13 V51" stroke="#0F172A" stroke-width="2.2"/>
+    <rect x="20" y="19" width="24" height="7" rx="2" fill="#C2410C"/>
+    <rect x="20" y="29" width="13" height="7" rx="2" fill="#0F172A" opacity="0.88"/>
+    <rect x="37" y="29" width="7" height="7" rx="1.5" fill="none" stroke="#C2410C" stroke-width="2"/>
+    <rect x="20" y="39" width="18" height="7" rx="2" fill="#C2410C" opacity="0.72"/>
+  </g>
+  </g>
+  <text x="148" y="52" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" letter-spacing="1.2" fill="#C2410C">FINITE-CAPACITY SCHEDULING · RUST</text>
+  <text x="148" y="90" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.6" fill="#0F172A">Bobbin Works</text>
+  <text x="148" y="118" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#475569">Half-open shift calendars, IANA DST zones, downtime, and bottleneck detection.</text>
+  <rect x="148" y="136" width="152" height="25" rx="5" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/><text x="224.0" y="152.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="500" fill="#475569">Rust library + CLI</text><rect x="310" y="136" width="124" height="25" rx="5" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/><text x="372.0" y="152.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="500" fill="#475569">IANA DST exact</text><rect x="444" y="136" width="138" height="25" rx="5" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/><text x="513.0" y="152.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="500" fill="#475569">drum-buffer-rope</text>
+
+</svg>
