@@ -1,11 +1,3 @@
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bobbin-works-header-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/bobbin-works-header-light.svg">
-    <img alt="Bobbin Works — Finite-capacity production scheduling library and CLI in Rust with half-open shift calendars, IANA DST zones, downtime, and bottleneck detection" src="assets/bobbin-works-header-light.svg" width="800">
-  </picture>
-</div>
-
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -62,14 +54,6 @@ Run the canonical acceptance fixture (the "Berlin" example from
 bobbin-works schedule --input examples/berlin.json
 ```
 
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bobbin-works-timeline-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/bobbin-works-timeline-light.svg">
-    <img alt="Berlin shift schedule chart for 2026-01-05 (08:00-16:00 Europe/Berlin) showing Mill as the bottleneck with 450 min available vs 500 min demand, 09:00-09:30 PM-01 planned downtime, A x 40, B x 25, C x 5 released, and C x 5 deferred to 2026-01-06" src="assets/bobbin-works-timeline-light.svg" width="800">
-  </picture>
-</div>
-
 The expected result, derived independently of the implementation, is:
 
 | Quantity | Mill | Drill | Assemble |
@@ -85,10 +69,6 @@ The expected result, derived independently of the implementation, is:
 - **Rope release**: 40 A, 25 B, and 5 C are released; **5 C are deferred** to the
   next production date `2026-01-06`.
 - **Downstream**: Drill and Assemble do not constrain (195 < 480 and 85 < 480).
-
-<p align="center">
-  <img src="assets/bobbin-works-cli.png" alt="Terminal capture of bobbin-works schedule on examples/berlin.json and bobbin-works materialize across the Europe/Berlin 2026-03-28 spring-forward DST night shift showing 420 actual minutes vs 480 nominal minutes" width="840">
-</p>
 
 ```bash
 # Machine-readable JSON
@@ -195,10 +175,14 @@ error code rather than silently corrected:
 - Both utilization figures are **`null`** in JSON (and `n/a` in the human
   report) when a resource has no available time; a ratio with a zero divisor is
   undefined, not zero.
-- The **drum schedule** is minute-exact. A unit may pause across downtime or a
-  shift boundary and resume in a later segment. If the horizon cannot finish the
-  whole unit, the drum defers that unit and all later units without releasing the
-  partial work.
+- The **drum schedule** is exact to the second. Timestamps keep their accepted
+  precision; work consumes the exact available instants, so a unit may pause
+  across downtime or a shift boundary — including mid-unit at a second-precision
+  boundary — and resume in a later segment. Capacity and the schedule sum the
+  same working durations: a zero shortfall always means the work fits. Minute
+  counters in the reports truncate only at the aggregate. If the horizon cannot
+  finish the whole unit, the drum defers that unit and all later units without
+  releasing the partial work.
 - **Downstream** operations also pause across the resource's own downtime and
   shift boundaries. If the horizon cannot finish a downstream unit, its remaining
   work appears in a labeled tail after the final available interval. The `tail`
@@ -248,7 +232,7 @@ Out of scope for v1:
 - OEE beyond the availability slice.
 - Rostering/payroll/labor law.
 - Resources with concurrency > 1 (one job at a time is assumed).
-- A **bottleneck that is a middle operation**: the minute-exact drum timeline
+- A **bottleneck that is a middle operation**: the exact drum timeline
   requires the bottleneck to be the first operation of every product's route
   (the standard Drum-Buffer-Rope case). Capacity and bottleneck detection are
   always computed; the downstream unit-transfer timeline follows resources after

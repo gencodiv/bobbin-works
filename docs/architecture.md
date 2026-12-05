@@ -123,7 +123,7 @@ Validation lives at the boundary. Inside the system, types are trusted and logic
 - Overlapping intervals. Two intervals with the same owner state and resource must not overlap. A violation is a typed validation error at parse time.
 - Unattributed event. A downtime or operation interval must be fully contained in an available shift interval of its resource. Otherwise it is rejected as unattributed, not silently assigned.
 - Invalid zone. A site without an IANA zone, or with an unresolvable zone, is rejected at load.
-- Nonexistent local time. A local time inside a spring-forward gap is rejected. A local time in a fall-back overlap is disambiguated with an explicit fold, defaulting to the first occurrence only when the caller stated it.
+- Nonexistent local time. A local time inside a spring-forward gap is rejected. A local time in a fall-back overlap is ambiguous; resolution always takes the first occurrence. The v1 input contract has no fold selector, so the second occurrence is unreachable through the CLI or the model.
 - Non-positive duration. An interval where `end <= start` is rejected.
 - Unknown reason code. A downtime event must reference an existing reason code in a planned or unplanned category.
 - Idempotency. Reapplying the same event set yields the same calendar, the same available time, and the same bottleneck. State changes converge, per `make-operations-idempotent` intent even though that principle skill was not read this session.
@@ -260,9 +260,14 @@ minutes.
 **Minute totals.** Durations derive from exact instants. Totals truncate to
 whole minutes at the aggregate, so a 30-minute downtime offset by 30 seconds
 (09:00:30 to 09:30:30) removes exactly 30 minutes of available time rather than
-29. Per-interval truncation only applies when consuming whole-minute work
-pieces, which is conservative by at most the remainder of one minute per pause
-boundary.
+29. Consumption is exact to the second: the input contract accepts
+second-precision timestamps, so an available fragment's sub-minute remainder is
+carried across a pause or shift boundary, including a resume mid-unit, instead
+of being stranded at each boundary. Capacity and the schedule therefore sum the
+same working durations, and a zero shortfall always means the work fits. The
+`spillover_minutes` counter also truncates at the aggregate; a sub-minute
+downstream overrun reports `tail: true` with exact segment instants while its
+spillover counter reads zero.
 
 **Boundary validation.** Unknown fields, duplicate resources, duplicate
 production dates, duplicate reason codes, a partial or duplicated drum sequence,
