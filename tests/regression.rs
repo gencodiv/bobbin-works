@@ -444,3 +444,274 @@ fn adjacent_downtime_is_order_independent() {
         assert_eq!(rows[0].available_minutes, 420);
     }
 }
+
+/// Mill bottleneck with a huge Drill step; the other order carries a huge Mill
+/// step. The downstream tail arithmetic must be checked, never a panic.
+fn overflow_fixture(drill_minutes: u64) -> String {
+    format!(
+        r#"{{
+      "site": {{ "name": "Berlin", "zone": "Europe/Berlin" }},
+      "production_dates": ["2026-01-05"],
+      "shifts": [ {{ "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill", "Drill"] }} ],
+      "resources": ["Mill", "Drill"],
+      "products": [
+        {{ "name": "A", "route": [ {{ "resource": "Mill", "minutes": 1 }}, {{ "resource": "Drill", "minutes": {drill_minutes} }} ] }},
+        {{ "name": "B", "route": [ {{ "resource": "Mill", "minutes": 9000000000000000000 }}, {{ "resource": "Drill", "minutes": 1 }} ] }}
+      ],
+      "orders": [ {{ "product": "A", "quantity": 1 }}, {{ "product": "B", "quantity": 1 }} ],
+      "sequence": ["A", "B"]
+    }}"#
+    )
+}
+
+#[test]
+fn huge_downstream_tail_is_checked_overflow_not_panic() {
+    // 10^12 and 10^15 minute Drill steps overflow the timestamp range; the
+    // error must be ArithmeticOverflow in both debug and release builds.
+    for drill_minutes in [1_000_000_000_000_u64, 1_000_000_000_000_000_u64] {
+        let resolved = resolve_json(&overflow_fixture(drill_minutes)).unwrap();
+        let err = schedule(&resolved).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::ArithmeticOverflow,
+            "drill_minutes={drill_minutes}: {err}"
+        );
+    }
+}
+
+#[test]
+fn out_of_bounds_duration_is_checked_overflow_not_panic() {
+    // 10^18 minutes exceeds even TimeDelta::minutes; same checked error.
+    let resolved = resolve_json(&overflow_fixture(1_000_000_000_000_000_000)).unwrap();
+    let err = schedule(&resolved).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ArithmeticOverflow, "{err}");
+}
+
+/// Mill and Drill 08:00-16:00, Drill down 15:00-16:00, 8 units Mill 60 -> Drill 30.
+fn shift_end_downtime_fixture() -> String {
+    r#"{
+      "site": { "name": "Berlin", "zone": "Europe/Berlin" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill", "Drill"] } ],
+      "resources": ["Mill", "Drill"],
+      "reason_codes": [ { "code": "PM-01", "category": "planned" } ],
+      "downtime": [
+        { "resource": "Drill", "start": "2026-01-05T15:00:00", "end": "2026-01-05T16:00:00", "reason": "PM-01", "category": "planned" }
+      ],
+      "products": [
+        { "name": "A", "route": [ { "resource": "Mill", "minutes": 60 }, { "resource": "Drill", "minutes": 30 } ] }
+      ],
+      "orders": [ { "product": "A", "quantity": 8 } ],
+      "sequence": ["A"]
+    }"#
+    .to_string()
+}
+
+fn berlin_local(h: u32, m: u32) -> chrono::DateTime<chrono::Utc> {
+    // 2026-01-05, Europe/Berlin is UTC+1 with no daylight saving.
+    let naive = chrono::NaiveDate::from_ymd_opt(2026, 1, 5)
+        .unwrap()
+        .and_hms_opt(h, m, 0)
+        .unwrap();
+    let tz: chrono_tz::Tz = "Europe/Berlin".parse().unwrap();
+    use chrono::TimeZone;
+    match tz.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => dt.with_timezone(&chrono::Utc),
+        other => panic!("expected single local time, got {:?}", other),
+    }
+}
+
+#[test]
+fn tail_respects_shift_end_and_declared_downtime() {
+    let resolved = resolve_json(&shift_end_downtime_fixture()).unwrap();
+    let out = schedule(&resolved).unwrap();
+    assert_eq!(out.bottleneck.as_deref(), Some("Mill"));
+
+    let drill = out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Drill")
+        .unwrap();
+    let dt_start = berlin_local(15, 0);
+    let dt_end = berlin_local(16, 0);
+    let shift_end = dt_end;
+
+    // No Drill segment may intersect the declared downtime, and every tail
+    // starts no earlier than the resource's actual shift end.
+    for op in &drill.operations {
+        for seg in &op.segments {
+            assert!(
+                seg.end <= dt_start || seg.start >= dt_end,
+                "Drill segment intersects downtime: {:?}",
+                seg
+            );
+        }
+        if op.tail {
+            let tail = op.segments.last().unwrap();
+            assert!(
+                tail.start >= shift_end,
+                "tail starts before the shift end: {:?}",
+                op
+            );
+            // Reported spillover is the work minutes beyond the calendar and
+            // matches the tail segment's duration and end instant.
+            assert_eq!(op.spillover_minutes, tail.minutes(), "{:?}", op);
+            assert_eq!(
+                op.end,
+                tail.start + chrono::Duration::minutes(op.spillover_minutes),
+                "{:?}",
+                op
+            );
+        }
+    }
+
+    // Units 7 and 8 cannot fit inside the calendar: unit 7 waits out the
+    // downtime and starts at the 16:00 shift end; unit 8 follows in
+    // precedence order.
+    let u7 = drill.operations.iter().find(|o| o.unit == 7).unwrap();
+    assert!(u7.tail);
+    assert_eq!(u7.segments.len(), 1);
+    assert_eq!(u7.start, berlin_local(16, 0));
+    assert_eq!(u7.end, berlin_local(16, 30));
+    assert_eq!(u7.spillover_minutes, 30);
+    let u8 = drill.operations.iter().find(|o| o.unit == 8).unwrap();
+    assert!(u8.tail);
+    assert_eq!(u8.start, berlin_local(16, 30));
+    assert_eq!(u8.end, berlin_local(17, 0));
+    assert_eq!(u8.spillover_minutes, 30);
+
+    // Precedence: each Drill operation starts no earlier than its unit's Mill
+    // finish, and Drill operations do not overlap.
+    let mill = &out.drum;
+    for unit in 1..=8_u64 {
+        let m = mill.operations.iter().find(|o| o.unit == unit).unwrap();
+        let d = drill.operations.iter().find(|o| o.unit == unit).unwrap();
+        assert!(
+            d.start >= m.end,
+            "unit {unit} Drill starts before Mill finish"
+        );
+    }
+    for w in drill.operations.windows(2) {
+        assert!(w[0].end <= w[1].start, "Drill operations overlap");
+    }
+
+    // All 8 units x 30 minutes of Drill work are accounted for.
+    let total: i64 = drill
+        .operations
+        .iter()
+        .map(|o| bobbin_works::interval::total_minutes(&o.segments))
+        .sum();
+    assert_eq!(total, 240);
+}
+
+/// Overnight fixture: 96 units of A, Mill 5 -> Drill 6, on 2026-01-05/06.
+fn overnight_fixture() -> String {
+    r#"{
+      "site": { "name": "Berlin", "zone": "Europe/Berlin" },
+      "production_dates": ["2026-01-05", "2026-01-06"],
+      "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill", "Drill"] } ],
+      "resources": ["Mill", "Drill"],
+      "products": [
+        { "name": "A", "route": [ { "resource": "Mill", "minutes": 5 }, { "resource": "Drill", "minutes": 6 } ] }
+      ],
+      "orders": [ { "product": "A", "quantity": 96 } ],
+      "sequence": ["A"]
+    }"#
+    .to_string()
+}
+
+#[test]
+fn human_and_json_scheduled_minutes_match_summed_segments() {
+    let resolved = resolve_json(&overnight_fixture()).unwrap();
+    let out = schedule(&resolved).unwrap();
+    let drill_cap = out.capacity.iter().find(|r| r.resource == "Drill").unwrap();
+    assert_eq!(drill_cap.scheduled_minutes, 576);
+    let drill_tl = out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Drill")
+        .unwrap();
+    // Independently summed working minutes from the segments.
+    let summed: i64 = drill_tl
+        .operations
+        .iter()
+        .map(|o| bobbin_works::interval::total_minutes(&o.segments))
+        .sum();
+    assert_eq!(summed, 576);
+
+    // The human report shows the same number, not elapsed time with pauses.
+    let human = bobbin_works::report::human(&out);
+    let drill_line = human
+        .lines()
+        .find(|l| l.trim_start().starts_with("Drill") && l.contains("demand"))
+        .unwrap();
+    assert!(drill_line.contains("scheduled   576 min"), "{drill_line}");
+
+    // One Drill operation pauses overnight and is reported as paused.
+    let paused = drill_tl
+        .operations
+        .iter()
+        .filter(|o| o.segments.len() > 1)
+        .count();
+    assert_eq!(paused, 1);
+    assert!(drill_line.contains("(1 op(s) paused)"), "{drill_line}");
+
+    // The JSON report carries the same number.
+    let json = bobbin_works::report::json(&out);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let drill_json = v["capacity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"] == "Drill")
+        .unwrap();
+    assert_eq!(drill_json["scheduled_minutes"], 576);
+}
+
+#[test]
+fn intra_unit_pause_is_displayed_in_drum_report() {
+    // A single 90-minute drum unit paused by a 09:00-09:30 stop must show the
+    // pause in the human report.
+    let json = r#"{
+      "site": { "name": "Berlin", "zone": "Europe/Berlin" },
+      "production_dates": ["2026-01-05"],
+      "time_buffer_minutes": 100,
+      "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill"] } ],
+      "resources": ["Mill"],
+      "reason_codes": [ { "code": "PM-01", "category": "planned" } ],
+      "downtime": [
+        { "resource": "Mill", "start": "2026-01-05T09:00:00", "end": "2026-01-05T09:30:00", "reason": "PM-01", "category": "planned" }
+      ],
+      "products": [ { "name": "A", "route": [ { "resource": "Mill", "minutes": 90 } ] } ],
+      "orders": [ { "product": "A", "quantity": 1 } ]
+    }"#;
+    let resolved = resolve_json(json).unwrap();
+    let out = schedule(&resolved).unwrap();
+    let human = bobbin_works::report::human(&out);
+    assert!(
+        human.contains("(pause 09:00-09:30)"),
+        "intra-unit pause not displayed: {human}"
+    );
+}
+
+#[test]
+fn subminute_downtime_removes_exact_whole_minutes() {
+    // A 30-minute downtime offset by 30 seconds removes exactly 30 minutes of
+    // available time: 450, not 449. Minute totals derive from exact instants
+    // and truncate only at the aggregate.
+    let json = r#"{
+      "site": { "name": "Berlin", "zone": "Europe/Berlin" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill"] } ],
+      "resources": ["Mill"],
+      "reason_codes": [ { "code": "PM-01", "category": "planned" } ],
+      "downtime": [
+        { "resource": "Mill", "start": "2026-01-05T09:00:30", "end": "2026-01-05T09:30:30", "reason": "PM-01", "category": "planned" }
+      ],
+      "products": [ { "name": "A", "route": [ { "resource": "Mill", "minutes": 5 } ] } ],
+      "orders": [ { "product": "A", "quantity": 1 } ]
+    }"#;
+    let resolved = resolve_json(json).unwrap();
+    let rows = bobbin_works::capacity::capacity(&resolved).unwrap();
+    assert_eq!(rows[0].available_minutes, 450);
+}

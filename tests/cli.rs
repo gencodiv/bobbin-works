@@ -136,3 +136,48 @@ fn validate_rejects_overlapping_downtime() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("OverlappingDowntime"), "{}", err);
 }
+
+fn overflow_fixture_json(drill_minutes: &str) -> String {
+    format!(
+        r#"{{
+      "site": {{ "name": "Berlin", "zone": "Europe/Berlin" }},
+      "production_dates": ["2026-01-05"],
+      "shifts": [ {{ "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill", "Drill"] }} ],
+      "resources": ["Mill", "Drill"],
+      "products": [
+        {{ "name": "A", "route": [ {{ "resource": "Mill", "minutes": 1 }}, {{ "resource": "Drill", "minutes": {drill_minutes} }} ] }},
+        {{ "name": "B", "route": [ {{ "resource": "Mill", "minutes": 9000000000000000000 }}, {{ "resource": "Drill", "minutes": 1 }} ] }}
+      ],
+      "orders": [ {{ "product": "A", "quantity": 1 }}, {{ "product": "B", "quantity": 1 }} ],
+      "sequence": ["A", "B"]
+    }}"#
+    )
+}
+
+#[test]
+fn overflow_fixtures_exit_1_with_arithmetic_overflow() {
+    // Huge downstream steps must produce a controlled ArithmeticOverflow error
+    // (exit 1), never a panic (exit 101), in both debug and release builds.
+    let dir = std::env::temp_dir().join("bobbin-works-cli-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    for drill_minutes in ["1000000000000", "1000000000000000", "1000000000000000000"] {
+        let path = dir.join(format!("overflow-{drill_minutes}.json"));
+        std::fs::write(&path, overflow_fixture_json(drill_minutes)).unwrap();
+        for cmd in ["validate", "schedule"] {
+            let out = Command::new(bin())
+                .args([cmd, "-i", path.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{cmd} drill={drill_minutes}: expected exit 1, stderr: {stderr}"
+            );
+            assert!(
+                stderr.contains("ArithmeticOverflow"),
+                "{cmd} drill={drill_minutes}: {stderr}"
+            );
+        }
+    }
+}
