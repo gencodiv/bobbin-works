@@ -101,8 +101,17 @@ pub fn difference(base: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
 }
 
 /// Total minutes covered by a disjoint set of intervals.
+///
+/// Durations derive from the exact instants. The aggregate truncates to whole
+/// minutes, so second-level offsets in the input cancel out across interval
+/// boundaries instead of each interval truncating independently (a 30-minute
+/// downtime offset by 30 seconds then removes exactly 30 minutes, not 29).
 pub fn total_minutes(intervals: &[Interval]) -> i64 {
-    intervals.iter().map(|i| i.minutes()).sum()
+    let secs: i64 = intervals
+        .iter()
+        .map(|i| (i.end - i.start).num_seconds())
+        .sum();
+    secs / 60
 }
 
 #[cfg(test)]

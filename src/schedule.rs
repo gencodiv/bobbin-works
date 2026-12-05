@@ -69,7 +69,8 @@ pub struct OperationRecord {
     /// (downstream tail absorbed by slack capacity).
     #[serde(default, skip_serializing_if = "is_false")]
     pub tail: bool,
-    /// Minutes by which the operation runs past the resource's shift end.
+    /// Minutes of work the horizon could not place inside the calendar. Only
+    /// set when `tail` is true.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub spillover_minutes: i64,
 }
@@ -273,6 +274,18 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     // horizon is labeled as a tail.
     let mut downstream: BTreeMap<String, Vec<OperationRecord>> = BTreeMap::new();
     let mut cursors: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    // The last actual shift end per resource. A tail must start no earlier
+    // than this instant; declared downtime is contained inside shifts, so the
+    // shift end also dominates every downtime end.
+    let mut shift_end_by_resource: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    for s in &resolved.shift_instances {
+        for r in &s.resources {
+            let entry = shift_end_by_resource.entry(r.clone()).or_insert(s.end);
+            if s.end > *entry {
+                *entry = s.end;
+            }
+        }
+    }
     for r in &resolved.resources {
         if *r != drum {
             downstream.insert(r.clone(), Vec::new());
@@ -292,10 +305,39 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             let unit_min = step.minutes as i64;
             let mut res = consume(avail, start, unit_min);
             let tail = res.scheduled_minutes < unit_min;
+            let shift_end = shift_end_by_resource.get(&step.resource).copied();
             let spillover_minutes = if tail {
                 let remaining = unit_min - res.scheduled_minutes;
-                let tail_start = res.next;
-                let tail_end = tail_start + Duration::minutes(remaining);
+                // A tail runs past the calendar: it starts at the resource's
+                // actual shift end, after all declared downtime, and never
+                // before the preceding operation finishes (`res.next` keeps
+                // precedence). It must not land inside downtime.
+                let mut tail_start = res.next;
+                if let Some(se) = shift_end {
+                    if tail_start < se {
+                        tail_start = se;
+                    }
+                }
+                let delta = Duration::try_minutes(remaining).ok_or_else(|| {
+                    BobbinError::new(
+                        ErrorCode::ArithmeticOverflow,
+                        format!(
+                            "downstream work of {} minutes on '{}' exceeds the supported duration range",
+                            remaining, step.resource
+                        ),
+                    )
+                    .resource(&step.resource)
+                })?;
+                let tail_end = tail_start.checked_add_signed(delta).ok_or_else(|| {
+                    BobbinError::new(
+                        ErrorCode::ArithmeticOverflow,
+                        format!(
+                            "downstream tail on '{}' extends beyond the supported time range",
+                            step.resource
+                        ),
+                    )
+                    .resource(&step.resource)
+                })?;
                 res.segments.push(Interval {
                     start: tail_start,
                     end: tail_end,
@@ -398,7 +440,15 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             deferred_batches.push(DeferredBatch {
                 product: product.clone(),
                 quantity: *qty,
-                minutes: (*qty as i64) * unit_min,
+                minutes: (*qty as i64).checked_mul(unit_min).ok_or_else(|| {
+                    BobbinError::new(
+                        ErrorCode::ArithmeticOverflow,
+                        format!(
+                            "deferred minutes for '{}' overflow the supported range",
+                            product
+                        ),
+                    )
+                })?,
                 next_production_date,
             });
         }

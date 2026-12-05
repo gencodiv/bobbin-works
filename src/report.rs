@@ -126,10 +126,18 @@ pub fn human(output: &ScheduleOutput) -> String {
         let group = &ops[i..j];
         let first = group[0].start;
         let last = group[group.len() - 1].end;
+        // Pauses are the gaps between consecutive segments, so a stop that
+        // splits one operation is displayed exactly like a stop between two.
         let mut pauses = Vec::new();
-        for k in 0..group.len() - 1 {
-            if group[k].end < group[k + 1].start {
-                pauses.push((group[k].end, group[k + 1].start));
+        let mut prev_end: Option<DateTime<Utc>> = None;
+        for op in group {
+            for seg in &op.segments {
+                if let Some(pe) = prev_end {
+                    if pe < seg.start {
+                        pauses.push((pe, seg.start));
+                    }
+                }
+                prev_end = Some(seg.end);
             }
         }
         let pause_str = if pauses.is_empty() {
@@ -187,15 +195,13 @@ pub fn human(output: &ScheduleOutput) -> String {
 
     s.push_str("Downstream (unit transfer)\n");
     for t in &output.downstream {
-        let scheduled: i64 = t
-            .operations
-            .iter()
-            .map(|o| o.end - o.start)
-            .map(|d| d.num_minutes())
-            .sum();
+        // Scheduled minutes come from the capacity table, the same value the
+        // JSON report carries: working time without pauses. Summing elapsed
+        // time per operation would count downtime and overnight pauses as work.
         let row = output.capacity.iter().find(|r| r.resource == t.resource);
         let avail = row.map(|r| r.available_minutes).unwrap_or(0);
         let demand = row.map(|r| r.demand_minutes).unwrap_or(0);
+        let scheduled = row.map(|r| r.scheduled_minutes).unwrap_or(0);
         let fits_demand = demand <= avail;
         let fit = if fits_demand {
             "fits (not a constraint)"
@@ -208,9 +214,15 @@ pub fn human(output: &ScheduleOutput) -> String {
         } else {
             String::new()
         };
+        let paused = t.operations.iter().filter(|o| o.segments.len() > 1).count();
+        let paused_note = if paused > 0 {
+            format!("  ({} op(s) paused)", paused)
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "  {:12} demand {:>5} min  scheduled {:>5} min  available {:>5} min  {}{}\n",
-            t.resource, demand, scheduled, avail, fit, tail_note
+            "  {:12} demand {:>5} min  scheduled {:>5} min  available {:>5} min  {}{}{}\n",
+            t.resource, demand, scheduled, avail, fit, tail_note, paused_note
         ));
     }
     s.push('\n');
