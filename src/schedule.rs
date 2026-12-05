@@ -128,10 +128,8 @@ pub struct ScheduleOutput {
 /// Result of consuming minutes from a set of available intervals.
 struct ConsumeResult {
     segments: Vec<Interval>,
-    /// Working time placed, in exact seconds. Minute counters derive from
-    /// this by aggregate truncation, so a partially consumed unit and its
-    /// downstream tail always sum to the unit's full duration.
-    scheduled_seconds: i64,
+    /// Work still to place, including the fraction of a minute after a pause.
+    remaining_seconds: i128,
     next: DateTime<Utc>,
 }
 
@@ -147,7 +145,7 @@ struct ConsumeResult {
 /// means the work fits. Minute counters truncate only at the aggregate.
 fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> ConsumeResult {
     let mut segments = Vec::new();
-    let mut remaining_secs = minutes * 60;
+    let mut remaining_secs = i128::from(minutes) * 60;
     let mut cursor = start;
     for av in available {
         if av.end <= cursor {
@@ -157,7 +155,7 @@ fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> Consum
         // Cap the segment by the interval's remaining width so the addition
         // never overflows the timestamp, however large `remaining_secs` is.
         let available_here = (av.end - seg_start).num_seconds();
-        let take = remaining_secs.min(available_here);
+        let take = remaining_secs.min(i128::from(available_here)) as i64;
         if take <= 0 {
             continue;
         }
@@ -166,7 +164,7 @@ fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> Consum
             start: seg_start,
             end: seg_end,
         });
-        remaining_secs -= take;
+        remaining_secs -= i128::from(take);
         cursor = seg_end;
         if remaining_secs <= 0 {
             break;
@@ -174,7 +172,7 @@ fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> Consum
     }
     ConsumeResult {
         segments,
-        scheduled_seconds: minutes * 60 - remaining_secs,
+        remaining_seconds: remaining_secs,
         next: cursor,
     }
 }
@@ -246,7 +244,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         let mut scheduled_qty: u64 = 0;
         for unit in 1..=qty {
             let res = consume(&drum_available, cursor, unit_min);
-            if res.scheduled_seconds == unit_min * 60 {
+            if res.remaining_seconds == 0 {
                 let start = res.segments[0].start;
                 let end = res.segments.last().unwrap().end;
                 drum_ops.push(OperationRecord {
@@ -313,13 +311,12 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                 .unwrap_or(prev_finish);
             let unit_min = step.minutes as i64;
             let mut res = consume(avail, start, unit_min);
-            let tail = res.scheduled_seconds < unit_min * 60;
+            let tail = res.remaining_seconds > 0;
             let shift_end = shift_end_by_resource.get(&step.resource).copied();
             let spillover_minutes = if tail {
                 // Exact remaining work; the consumed part plus the tail sum to
                 // the unit's full duration even across a sub-minute boundary.
-                let remaining_secs = unit_min * 60 - res.scheduled_seconds;
-                let remaining = remaining_secs / 60;
+                let remaining_secs = res.remaining_seconds;
                 // A tail runs past the calendar: it starts at the resource's
                 // actual shift end, after all declared downtime, and never
                 // before the preceding operation finishes (`res.next` keeps
@@ -330,12 +327,12 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                         tail_start = se;
                     }
                 }
-                let delta = Duration::try_seconds(remaining_secs).ok_or_else(|| {
+                let delta = i64::try_from(remaining_secs).ok().and_then(Duration::try_seconds).ok_or_else(|| {
                     BobbinError::new(
                         ErrorCode::ArithmeticOverflow,
                         format!(
                             "downstream work of {} minutes on '{}' exceeds the supported duration range",
-                            remaining, step.resource
+                            remaining_secs / 60, step.resource
                         ),
                     )
                     .resource(&step.resource)
@@ -355,7 +352,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                     end: tail_end,
                 });
                 res.next = tail_end;
-                remaining
+                delta.num_minutes()
             } else {
                 0
             };

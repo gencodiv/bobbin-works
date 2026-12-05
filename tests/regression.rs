@@ -958,3 +958,22 @@ fn subminute_fragments_stay_consistent_across_a_shift_boundary() {
         chrono::Utc.with_ymd_and_hms(2026, 1, 5, 6, 2, 45).unwrap()
     );
 }
+
+#[test]
+fn enormous_drum_unit_is_deferred_whole() {
+    for minutes in [307445734561826161_i64, 307445734561825861] {
+        let input = serde_json::json!({
+            "site": {"name": "Plant", "zone": "UTC"},
+            "production_dates": ["2026-01-05"],
+            "shifts": [{"name": "Day", "start": "08:00", "end": "16:00", "resources": ["M"]}],
+            "resources": ["M"],
+            "products": [{"name": "A", "route": [{"resource":"M","minutes": minutes}]}],
+            "orders": [{"product":"A","quantity":1}],
+            "sequence": ["A"]
+        });
+        let result = schedule(&resolve_json(&input.to_string()).unwrap()).unwrap();
+        assert!(result.released.is_empty());
+        assert_eq!(result.deferred[0].minutes, minutes);
+        assert_eq!(result.deferred[0].quantity, 1);
+    }
+}
