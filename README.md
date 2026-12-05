@@ -1,4 +1,21 @@
-# Bobbin Works
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bobbin-works-header-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bobbin-works-header-light.svg">
+    <img alt="Bobbin Works — Finite-capacity production scheduling library and CLI in Rust with half-open shift calendars, IANA DST zones, downtime, and bottleneck detection" src="assets/bobbin-works-header-light.svg" width="800">
+  </picture>
+</div>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#cli">CLI</a> ·
+  <a href="#input">Input</a> ·
+  <a href="#output-guarantees">Output guarantees</a> ·
+  <a href="#time-zone-and-dst-semantics">DST semantics</a> ·
+  <a href="#bottleneck-definition">Bottlenecks</a> ·
+  <a href="docs/architecture.md">Architecture</a>
+</p>
 
 Finite-capacity production scheduling for a small factory. Bobbin Works answers one
 question: **which resource is the bottleneck, and how does the shift calendar and
@@ -14,6 +31,8 @@ definition).
 
 Bobbin Works ships as a Rust library and a command-line tool.
 
+> **Status:** Pre-release (stacked on [PR #1](https://github.com/gencodiv/bobbin-works/pull/1); not yet published on crates.io). Install from the release branch source checkout below.
+
 ## Install
 
 Requires a stable Rust toolchain. Developed and tested against **Rust 1.99.0**;
@@ -24,6 +43,7 @@ uses `edition = "2024"`, which requires Rust 1.85; verified with
 ```bash
 git clone https://github.com/gencodiv/bobbin-works
 cd bobbin-works
+git checkout feat/shiftloom-first-release
 cargo install --path . --locked
 ```
 
@@ -42,6 +62,14 @@ Run the canonical acceptance fixture (the "Berlin" example from
 bobbin-works schedule --input examples/berlin.json
 ```
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bobbin-works-timeline-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bobbin-works-timeline-light.svg">
+    <img alt="Berlin shift schedule chart for 2026-01-05 (08:00-16:00 Europe/Berlin) showing Mill as the bottleneck with 450 min available vs 500 min demand, 09:00-09:30 PM-01 planned downtime, A x 40, B x 25, C x 5 released, and C x 5 deferred to 2026-01-06" src="assets/bobbin-works-timeline-light.svg" width="800">
+  </picture>
+</div>
+
 The expected result, derived independently of the implementation, is:
 
 | Quantity | Mill | Drill | Assemble |
@@ -57,6 +85,10 @@ The expected result, derived independently of the implementation, is:
 - **Rope release**: 40 A, 25 B, and 5 C are released; **5 C are deferred** to the
   next production date `2026-01-06`.
 - **Downstream**: Drill and Assemble do not constrain (195 < 480 and 85 < 480).
+
+<p align="center">
+  <img src="assets/bobbin-works-cli.png" alt="Terminal capture of bobbin-works schedule on examples/berlin.json and bobbin-works materialize across the Europe/Berlin 2026-03-28 spring-forward DST night shift showing 420 actual minutes vs 480 nominal minutes" width="840">
+</p>
 
 ```bash
 # Machine-readable JSON

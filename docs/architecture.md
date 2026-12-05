@@ -243,13 +243,26 @@ pause across downtime or shift boundaries and resume in later segments. A drum
 unit that cannot finish within the horizon is deferred whole, and its partial
 segments are not released. The downstream timeline applies the same calendar
 rules. A downstream unit that cannot finish within the horizon receives a
-labeled tail beyond the final available interval, with `tail` and
-`spillover_minutes` recording the overrun. In the Berlin fixture, the final
+labeled tail that starts at the resource's final shift end, after all declared
+downtime, and preserves precedence order, so no tail segment intersects
+downtime. Tail duration construction and end arithmetic are checked; a duration
+that overflows the representable time range is rejected with
+`ArithmeticOverflow`. `tail` and `spillover_minutes` (the minutes of work
+beyond the calendar) record the overrun. In the Berlin fixture, the final
 Drill operation spills 4 minutes and the final Assemble operation spills 2
 minutes past 16:00. Buffer colors use elapsed time from the first start to the
 last finish, including pauses. `scheduled_minutes` counts working time without
-pauses. A 90-minute unit crossing a 30-minute stop therefore has 90 working
-minutes and 120 elapsed minutes.
+pauses; the human report and the JSON report carry the same value, and
+intra-unit pauses are displayed in both report sections. A 90-minute unit
+crossing a 30-minute stop therefore has 90 working minutes and 120 elapsed
+minutes.
+
+**Minute totals.** Durations derive from exact instants. Totals truncate to
+whole minutes at the aggregate, so a 30-minute downtime offset by 30 seconds
+(09:00:30 to 09:30:30) removes exactly 30 minutes of available time rather than
+29. Per-interval truncation only applies when consuming whole-minute work
+pieces, which is conservative by at most the remainder of one minute per pause
+boundary.
 
 **Boundary validation.** Unknown fields, duplicate resources, duplicate
 production dates, duplicate reason codes, a partial or duplicated drum sequence,
