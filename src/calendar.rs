@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 
-use crate::error::{ErrorCode, ShiftError};
+use crate::error::{BobbinError, ErrorCode};
 use crate::interval::Interval;
 use crate::zone::{resolve_required, Fold};
 
@@ -60,12 +60,12 @@ pub fn materialize(
     zone: &Tz,
     zone_name: &str,
     fold: Fold,
-) -> Result<ShiftInstance, ShiftError> {
+) -> Result<ShiftInstance, BobbinError> {
     let start_local = production_date.and_time(pattern.start);
     let end_date = if pattern.end <= pattern.start {
         production_date
             .succ_opt()
-            .ok_or_else(|| ShiftError::new(ErrorCode::InvalidInput, "shift end date overflow"))?
+            .ok_or_else(|| BobbinError::new(ErrorCode::InvalidInput, "shift end date overflow"))?
     } else {
         production_date
     };
@@ -76,7 +76,7 @@ pub fn materialize(
     let start = resolve_required(zone, start_local, fold, zone_name)?;
     let end = resolve_required(zone, end_local, fold, zone_name)?;
     if end <= start {
-        return Err(ShiftError::new(
+        return Err(BobbinError::new(
             ErrorCode::NonPositiveDuration,
             format!(
                 "materialized shift '{}' end is not after its start",

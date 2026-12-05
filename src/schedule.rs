@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
 
 use crate::capacity::{available_intervals, capacity};
-use crate::error::{ErrorCode, ShiftError};
+use crate::error::{BobbinError, ErrorCode};
 use crate::interval::{total_minutes, Interval};
 use crate::model::Resolved;
 
@@ -47,9 +47,9 @@ pub fn buffer_color(elapsed_minutes: i64, buffer_minutes: i64) -> BufferColor {
     }
     if elapsed_minutes > buffer_minutes {
         BufferColor::Black
-    } else if elapsed_minutes * 3 >= buffer_minutes * 2 {
+    } else if (elapsed_minutes as i128) * 3 >= (buffer_minutes as i128) * 2 {
         BufferColor::Red
-    } else if elapsed_minutes * 3 >= buffer_minutes {
+    } else if (elapsed_minutes as i128) * 3 >= buffer_minutes as i128 {
         BufferColor::Yellow
     } else {
         BufferColor::Green
@@ -133,7 +133,8 @@ struct ConsumeResult {
 
 /// Schedule `minutes` of work starting at `start`, walking through sorted
 /// available intervals. Returns run segments, minutes actually scheduled, and
-/// where the cursor ends.
+/// where the cursor ends. Segments may pause and resume. Callers defer an
+/// incomplete drum unit whole or label a downstream tail.
 fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> ConsumeResult {
     let mut segments = Vec::new();
     let mut remaining = minutes;
@@ -143,16 +144,19 @@ fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> Consum
             continue;
         }
         let seg_start = cursor.max(av.start);
-        let seg_end = (seg_start + Duration::minutes(remaining)).min(av.end);
-        if seg_end <= seg_start {
+        // Cap the segment by the interval's remaining width so the addition
+        // never overflows the timestamp, however large `remaining` is.
+        let available_here = (av.end - seg_start).num_minutes();
+        let take = remaining.min(available_here);
+        if take <= 0 {
             continue;
         }
+        let seg_end = seg_start + Duration::minutes(take);
         segments.push(Interval {
             start: seg_start,
             end: seg_end,
         });
-        let done = (seg_end - seg_start).num_minutes();
-        remaining -= done;
+        remaining -= take;
         cursor = seg_end;
         if remaining <= 0 {
             break;
@@ -177,7 +181,7 @@ fn drum_resource(resolved: &Resolved, bottleneck: &Option<String>) -> String {
 }
 
 /// Run the full schedule.
-pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, ShiftError> {
+pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     let rows = capacity(resolved)?;
     let bottleneck = rows
         .iter()
@@ -198,7 +202,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, ShiftError> {
     // v1 timeline requires the drum to be the first operation of every product.
     for p in resolved.products.values() {
         if p.route[0].resource != drum {
-            return Err(ShiftError::new(
+            return Err(BobbinError::new(
                 ErrorCode::UnsupportedTimeline,
                 format!(
                     "the bottleneck '{}' is not the first operation of product '{}'; a bottleneck-in-middle timeline is out of v1 scope (ADR open question)",
@@ -210,21 +214,6 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, ShiftError> {
 
     let available = available_intervals(resolved);
     let drum_available = available.get(&drum).cloned().unwrap_or_default();
-
-    // Shift end per resource (for downstream tail detection).
-    let shift_end: BTreeMap<String, Option<DateTime<Utc>>> = resolved
-        .resources
-        .iter()
-        .map(|r| {
-            let end = resolved
-                .shift_instances
-                .iter()
-                .filter(|s| s.resources.iter().any(|x| x == r))
-                .map(|s| s.end)
-                .max();
-            (r.clone(), end)
-        })
-        .collect();
 
     let horizon_start = drum_available.first().map(|i| i.start).unwrap_or_else(|| {
         resolved
@@ -279,6 +268,9 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, ShiftError> {
     }
 
     // --- Downstream timeline (unit transfer, precedence) ---
+    //
+    // Each operation uses its resource's available intervals. Work beyond the
+    // horizon is labeled as a tail.
     let mut downstream: BTreeMap<String, Vec<OperationRecord>> = BTreeMap::new();
     let mut cursors: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
     for r in &resolved.resources {
@@ -289,30 +281,46 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, ShiftError> {
     for (product, unit, drum_finish) in &released_units {
         let mut prev_finish = *drum_finish;
         for step in resolved.products[product].route.iter().skip(1) {
+            let avail = available
+                .get(&step.resource)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
             let start = cursors
                 .get(&step.resource)
                 .map(|c| (*c).max(prev_finish))
                 .unwrap_or(prev_finish);
-            let end = start + Duration::minutes(step.minutes as i64);
-            let shift_end_opt = shift_end.get(&step.resource).copied().flatten();
-            let (tail, spillover) = match shift_end_opt {
-                Some(se) if end > se => (true, (end - se).num_minutes()),
-                _ => (false, 0),
+            let unit_min = step.minutes as i64;
+            let mut res = consume(avail, start, unit_min);
+            let tail = res.scheduled_minutes < unit_min;
+            let spillover_minutes = if tail {
+                let remaining = unit_min - res.scheduled_minutes;
+                let tail_start = res.next;
+                let tail_end = tail_start + Duration::minutes(remaining);
+                res.segments.push(Interval {
+                    start: tail_start,
+                    end: tail_end,
+                });
+                res.next = tail_end;
+                remaining
+            } else {
+                0
             };
+            let op_start = res.segments.first().map(|s| s.start).unwrap_or(res.next);
+            let op_end = res.next;
             downstream
                 .get_mut(&step.resource)
                 .expect("downstream resource initialized")
                 .push(OperationRecord {
                     product: product.clone(),
                     unit: *unit,
-                    segments: vec![Interval { start, end }],
-                    start,
-                    end,
+                    segments: res.segments,
+                    start: op_start,
+                    end: op_end,
                     tail,
-                    spillover_minutes: spillover,
+                    spillover_minutes,
                 });
-            cursors.insert(step.resource.clone(), end);
-            prev_finish = end;
+            cursors.insert(step.resource.clone(), op_end);
+            prev_finish = op_end;
         }
     }
 
@@ -333,9 +341,9 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, ShiftError> {
     for row in rows.iter_mut() {
         row.scheduled_minutes = *scheduled_by_resource.get(&row.resource).unwrap_or(&0);
         row.actual_utilization = if row.available_minutes > 0 {
-            row.scheduled_minutes as f64 / row.available_minutes as f64
+            Some(row.scheduled_minutes as f64 / row.available_minutes as f64)
         } else {
-            0.0
+            None
         };
     }
 

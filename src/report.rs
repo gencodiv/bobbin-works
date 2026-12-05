@@ -23,11 +23,10 @@ pub fn local_time(zone: &Tz, t: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn pct(x: f64) -> String {
-    if x.is_infinite() {
-        "inf".to_string()
-    } else {
-        format!("{:.1}%", x * 100.0)
+fn pct(x: Option<f64>) -> String {
+    match x {
+        None => "n/a".to_string(),
+        Some(v) => format!("{:.1}%", v * 100.0),
     }
 }
 
@@ -35,7 +34,7 @@ fn pct(x: f64) -> String {
 pub fn human(output: &ScheduleOutput) -> String {
     let zone = zone_of(output);
     let mut s = String::new();
-    s.push_str("ShiftLoom schedule\n");
+    s.push_str("Bobbin Works schedule\n");
     s.push_str(&format!("Site: {} ({})\n", output.site, output.zone));
     s.push_str(&format!(
         "Horizon: {}\n",

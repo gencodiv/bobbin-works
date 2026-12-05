@@ -8,7 +8,7 @@
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 
-use crate::error::{ErrorCode, ShiftError};
+use crate::error::{BobbinError, ErrorCode};
 
 /// The result of resolving a local wall-clock time in a zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,14 +54,14 @@ pub fn resolve_required(
     local: NaiveDateTime,
     fold: Fold,
     zone_name: &str,
-) -> Result<DateTime<Utc>, ShiftError> {
+) -> Result<DateTime<Utc>, BobbinError> {
     match resolve_local(zone, local) {
         LocalResolution::Single(dt) => Ok(dt),
         LocalResolution::Ambiguous { first, second } => Ok(match fold {
             Fold::First => first,
             Fold::Second => second,
         }),
-        LocalResolution::Nonexistent => Err(ShiftError::new(
+        LocalResolution::Nonexistent => Err(BobbinError::new(
             ErrorCode::NonexistentLocalTime,
             format!("local time {} does not exist in zone {}", local, zone_name),
         )

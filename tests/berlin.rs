@@ -1,8 +1,8 @@
 //! The canonical Berlin fixture (ADR-001 section 10) must reproduce every number.
 
+use bobbin_works::{resolve, schedule, ScheduleInput};
 use chrono::{DateTime, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
-use shiftloom::{resolve, schedule, ScheduleInput};
 
 fn berlin() -> Tz {
     "Europe/Berlin".parse().unwrap()
@@ -20,7 +20,7 @@ fn local(h: u32, m: u32) -> DateTime<Utc> {
     }
 }
 
-fn run() -> shiftloom::ScheduleOutput {
+fn run() -> bobbin_works::ScheduleOutput {
     let input: ScheduleInput =
         serde_json::from_str(include_str!("../examples/berlin.json")).unwrap();
     let resolved = resolve(&input).unwrap();
@@ -28,9 +28,9 @@ fn run() -> shiftloom::ScheduleOutput {
 }
 
 fn cap<'a>(
-    out: &'a shiftloom::ScheduleOutput,
+    out: &'a bobbin_works::ScheduleOutput,
     r: &str,
-) -> &'a shiftloom::capacity::ResourceCapacity {
+) -> &'a bobbin_works::capacity::ResourceCapacity {
     out.capacity.iter().find(|c| c.resource == r).unwrap()
 }
 
@@ -55,19 +55,19 @@ fn utilization_matches() {
     let out = run();
     let mill = cap(&out, "Mill");
     assert!(
-        (mill.demand_utilization - 500.0 / 450.0).abs() < 1e-9,
+        (mill.demand_utilization.unwrap() - 500.0 / 450.0).abs() < 1e-9,
         "{}",
-        mill.demand_utilization
+        mill.demand_utilization.unwrap()
     );
     assert!(
-        (mill.actual_utilization - 1.0).abs() < 1e-9,
+        (mill.actual_utilization.unwrap() - 1.0).abs() < 1e-9,
         "{}",
-        mill.actual_utilization
+        mill.actual_utilization.unwrap()
     );
     let drill = cap(&out, "Drill");
-    assert!((drill.demand_utilization - 195.0 / 480.0).abs() < 1e-9);
+    assert!((drill.demand_utilization.unwrap() - 195.0 / 480.0).abs() < 1e-9);
     let assemble = cap(&out, "Assemble");
-    assert!((assemble.demand_utilization - 85.0 / 480.0).abs() < 1e-9);
+    assert!((assemble.demand_utilization.unwrap() - 85.0 / 480.0).abs() < 1e-9);
 }
 
 #[test]

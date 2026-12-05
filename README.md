@@ -1,10 +1,10 @@
-# ShiftLoom
+# Bobbin Works
 
-Finite-capacity production scheduling for a small factory. ShiftLoom answers one
+Finite-capacity production scheduling for a small factory. Bobbin Works answers one
 question: **which resource is the bottleneck, and how does the shift calendar and
 its downtime change the answer?**
 
-Every time fact in ShiftLoom is a half-open interval `[start, end)` on a
+Every time fact in Bobbin Works is a half-open interval `[start, end)` on a
 continuous UTC timeline. Shifts materialize from repeating patterns through an
 IANA zone, so daylight saving and midnight crossings are exact. Downtime is an
 interval with a reason code. Available time is the shift union minus downtime.
@@ -12,24 +12,25 @@ Load is the sum of demanded operation minutes. The bottleneck is the resource
 whose load meets or exceeds its available time (the Theory of Constraints
 definition).
 
-ShiftLoom ships as a Rust library and a command-line tool.
+Bobbin Works ships as a Rust library and a command-line tool.
 
 ## Install
 
 Requires a stable Rust toolchain. Developed and tested against **Rust 1.99.0**;
-the minimum supported Rust version (MSRV) is **1.74** (set by the current
-dependency set, not separately CI-tested).
+the minimum supported Rust version (MSRV) is **1.85** (the `clap` 4.6 dependency
+uses `edition = "2024"`, which requires Rust 1.85; verified with
+`cargo build --release --locked` on Rust 1.85.0).
 
 ```bash
-git clone https://github.com/gencodiv/shiftloom
-cd shiftloom
-cargo install --path .
+git clone https://github.com/gencodiv/bobbin-works
+cd bobbin-works
+cargo install --path . --locked
 ```
 
 Or, from crates.io once published:
 
 ```bash
-cargo install shiftloom
+cargo install bobbin-works --locked
 ```
 
 ## Quick start
@@ -38,7 +39,7 @@ Run the canonical acceptance fixture (the "Berlin" example from
 [`docs/architecture.md`](docs/architecture.md), section 10):
 
 ```bash
-shiftloom schedule --input examples/berlin.json
+bobbin-works schedule --input examples/berlin.json
 ```
 
 The expected result, derived independently of the implementation, is:
@@ -59,16 +60,16 @@ The expected result, derived independently of the implementation, is:
 
 ```bash
 # Machine-readable JSON
-shiftloom schedule --input examples/berlin.json --format json
+bobbin-works schedule --input examples/berlin.json --format json
 
 # Capacity / bottleneck only
-shiftloom capacity --input examples/berlin.json
+bobbin-works capacity --input examples/berlin.json
 
 # Validate input (exit 0 = valid)
-shiftloom validate --input examples/berlin.json
+bobbin-works validate --input examples/berlin.json
 
 # Verify daylight-saving elapsed time directly
-shiftloom materialize --zone Europe/Berlin --date 2026-03-28 --start 22:00 --end 06:00
+bobbin-works materialize --zone Europe/Berlin --date 2026-03-28 --start 22:00 --end 06:00
 #   nominal minutes: 480
 #   actual minutes:  420   (spring-forward skips an hour)
 #   crosses DST:     true
@@ -77,11 +78,14 @@ shiftloom materialize --zone Europe/Berlin --date 2026-03-28 --start 22:00 --end
 ## CLI
 
 ```
-shiftloom schedule    -i FILE [-f human|json]   Full schedule and report
-shiftloom capacity    -i FILE [-f human|json]   Capacity and bottleneck only
-shiftloom validate    -i FILE                   Validate; exit 0 when valid
-shiftloom materialize --zone Z --date D --start S --end E   Materialize one shift
+bobbin-works schedule    -i FILE [-f human|json]   Full schedule and report
+bobbin-works capacity    -i FILE [-f human|json]   Capacity and bottleneck only
+bobbin-works validate    -i FILE                   Validate; exit 0 when valid
+bobbin-works materialize --zone Z --date D --start S --end E   Materialize one shift
 ```
+
+The CLI keeps no state between invocations. Restarting the CLI or repeating a
+command with unchanged input produces the same report.
 
 ## Input
 
@@ -107,7 +111,15 @@ Input is JSON. The full schema is visible in
     { "name": "A", "route": [
       { "resource": "Mill", "minutes": 5 },
       { "resource": "Drill", "minutes": 2 },
-      { "resource": "Assemble", "minutes": 1 } ] }
+      { "resource": "Assemble", "minutes": 1 } ] },
+    { "name": "B", "route": [
+      { "resource": "Mill", "minutes": 8 },
+      { "resource": "Drill", "minutes": 3 },
+      { "resource": "Assemble", "minutes": 1 } ] },
+    { "name": "C", "route": [
+      { "resource": "Mill", "minutes": 10 },
+      { "resource": "Drill", "minutes": 4 },
+      { "resource": "Assemble", "minutes": 2 } ] }
   ],
   "orders": [
     { "product": "A", "quantity": 40 },
@@ -122,6 +134,22 @@ Time values are **local wall-clock in the site zone**, never fixed offsets.
 `downtime.start` / `downtime.end` use `YYYY-MM-DDTHH:MM:SS`; shift times use
 `HH:MM` (or `HH:MM:SS`).
 
+Input is validated strictly at the boundary and rejected with a machine-readable
+error code rather than silently corrected:
+
+- Unknown top-level or nested fields are rejected (a misspelled key cannot
+  silently drop its content).
+- Duplicate resources, production dates, reason codes, shift names, and product
+  names are rejected.
+- The drum `sequence` must be a permutation of the ordered products: a partial
+  sequence would drop orders and a duplicated entry would double them, so both
+  are rejected.
+- `time_buffer_minutes` must be non-negative.
+- Route steps must have positive duration and must not revisit a resource.
+- Order quantities and demand arithmetic are checked. An overflow is rejected
+  with `ArithmeticOverflow` instead of wrapping. Buffer thresholds also use
+  wide integer arithmetic.
+
 ## Output guarantees
 
 - **Available time** per resource = the union of its shift intervals minus its
@@ -132,9 +160,17 @@ Time values are **local wall-clock in the site zone**, never fixed offsets.
 - **Actual utilization** = scheduled work / available time (after the rope
   releases only what fits). This is the difference between *demand placed on a
   resource* and *work the resource actually performs*.
-- The **drum schedule** is minute-exact: work pauses across downtime and shift
-  boundaries, and a unit is never split (a partially schedulable unit is
-  deferred whole).
+- Both utilization figures are **`null`** in JSON (and `n/a` in the human
+  report) when a resource has no available time; a ratio with a zero divisor is
+  undefined, not zero.
+- The **drum schedule** is minute-exact. A unit may pause across downtime or a
+  shift boundary and resume in a later segment. If the horizon cannot finish the
+  whole unit, the drum defers that unit and all later units without releasing the
+  partial work.
+- **Downstream** operations also pause across the resource's own downtime and
+  shift boundaries. If the horizon cannot finish a downstream unit, its remaining
+  work appears in a labeled tail after the final available interval. The `tail`
+  flag and `spillover_minutes` make that overrun visible.
 - Intervals are half-open `[start, end)`. Adjacent intervals neither overlap nor
   leave a zero-width gap.
 
@@ -158,9 +194,12 @@ A resource is a bottleneck when its capacity is equal to or less than the demand
 placed on it (Goldratt & Cox, *The Goal*). Over one planning horizon, the
 bottleneck is the resource with the highest demand utilization whose load meets
 or exceeds available time; ties break on the larger queued load (excess demand),
-then on name. The capacity-constraint resource is the drum, and its available
-minutes are the plant's constrained throughput. When no resource meets the
-threshold, the plant has protective capacity and the constraint is market demand.
+then on name. A resource with positive demand and zero available time has
+infinite utilization and is the bottleneck. Ties are compared with exact integer
+arithmetic (cross-multiplication), never floating-point rounding. The
+capacity-constraint resource is the drum, and its available minutes are the
+plant's constrained throughput. When no resource meets the threshold, the plant
+has protective capacity and the constraint is market demand.
 
 ## Scope and limitations (v1)
 
@@ -182,15 +221,24 @@ Out of scope for v1:
   (the standard Drum-Buffer-Rope case). Capacity and bottleneck detection are
   always computed; the downstream unit-transfer timeline follows resources after
   the drum.
+- **Reentrant routes** (a route that visits the same resource more than once)
+  are rejected; the v1 downstream timeline assumes each resource is visited at
+  most once per product.
+- A **weekday or holiday calendar**: when `recurring` is true, the deferred
+  `next_production_date` is the calendar day after the last production date,
+  even when that day is a weekend or holiday. It is a nominal date, not proof of
+  a future shift. Set `recurring` to `false` to omit the date, then schedule the
+  deferred work later with explicit `production_dates`.
 
 ## Buffer colors
 
-The time buffer defaults to **half the drum makespan** (a v1 resolution of the
-lead-time open question in the architecture document); set
-`"time_buffer_minutes"` to override. Released orders are colored green (under
-one third of the buffer consumed), yellow (one to two thirds), red (over two
-thirds), or black (past due). Colors are informational, not a hard acceptance
-number.
+The time buffer defaults to **half the drum makespan**. Set
+`"time_buffer_minutes"` to override. For each released product batch, elapsed
+time runs from its first unit's start to its last unit's finish and includes
+pauses. Working minutes exclude pauses and appear in `scheduled_minutes`.
+Released orders are green under one third of the buffer, yellow from one third
+to under two thirds, red from two thirds through the full buffer, and black past
+the buffer. Colors are informational, not a hard acceptance number.
 
 ## Verification
 
@@ -200,19 +248,19 @@ example overlapping downtime:
 
 ```bash
 # Two Mill downtimes that overlap 09:00-09:30 are rejected.
-shiftloom validate --input examples/overlap.json
+bobbin-works validate --input examples/overlap.json
 # exit 1: OverlappingDowntime
 ```
 
-See `cargo test` for the full acceptance suite.
+Run `cargo test --release --locked` for the full acceptance and regression suite.
 
 ## Development
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo test --release --locked
+cargo build --release --locked
 ```
 
 ## License

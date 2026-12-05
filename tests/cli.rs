@@ -3,7 +3,7 @@
 use std::process::Command;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_shiftloom")
+    env!("CARGO_BIN_EXE_bobbin-works")
 }
 
 #[test]
@@ -95,6 +95,21 @@ fn materialize_reports_dst_elapsed_time() {
 }
 
 #[test]
+fn separate_invocations_produce_the_same_schedule() {
+    let run = || {
+        Command::new(bin())
+            .args(["schedule", "-i", "examples/berlin.json", "-f", "json"])
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    let second = run();
+    assert!(first.status.success());
+    assert!(second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+}
+
+#[test]
 fn validate_rejects_overlapping_downtime() {
     let json = r#"{
       "site": { "name": "Berlin", "zone": "Europe/Berlin" },
@@ -109,7 +124,7 @@ fn validate_rejects_overlapping_downtime() {
       "products": [ { "name": "A", "route": [ { "resource": "Mill", "minutes": 5 } ] } ],
       "orders": [ { "product": "A", "quantity": 1 } ]
     }"#;
-    let dir = std::env::temp_dir().join("shiftloom-cli-tests");
+    let dir = std::env::temp_dir().join("bobbin-works-cli-tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("overlap.json");
     std::fs::write(&path, json).unwrap();

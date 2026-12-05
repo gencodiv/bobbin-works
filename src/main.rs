@@ -1,19 +1,19 @@
-//! ShiftLoom command-line interface.
+//! Bobbin Works command-line interface.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use bobbin_works::calendar::{materialize, ShiftPattern};
+use bobbin_works::capacity::capacity;
+use bobbin_works::model::{resolve, ScheduleInput};
+use bobbin_works::report;
+use bobbin_works::schedule::schedule;
+use bobbin_works::zone::Fold;
 use chrono::{NaiveDate, NaiveTime};
 use clap::{Parser, Subcommand};
-use shiftloom::calendar::{materialize, ShiftPattern};
-use shiftloom::capacity::capacity;
-use shiftloom::model::{resolve, ScheduleInput};
-use shiftloom::report;
-use shiftloom::schedule::schedule;
-use shiftloom::zone::Fold;
 
 #[derive(Parser)]
-#[command(name = "shiftloom", version, about = "Finite-capacity production scheduling", long_about = None)]
+#[command(name = "bobbin-works", version, about = "Finite-capacity production scheduling", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -104,13 +104,13 @@ fn run() -> Result<(), String> {
                     } else {
                         ""
                     };
+                    let util = match r.demand_utilization {
+                        Some(u) => format!("{:.1}%", u * 100.0),
+                        None => "n/a".to_string(),
+                    };
                     println!(
                         "{:12} avail {:>5} min  demand {:>5} min  utilization {:>7}{}",
-                        r.resource,
-                        r.available_minutes,
-                        r.demand_minutes,
-                        format!("{:.1}%", r.demand_utilization * 100.0),
-                        mark
+                        r.resource, r.available_minutes, r.demand_minutes, util, mark
                     );
                 }
             }

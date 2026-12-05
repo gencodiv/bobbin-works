@@ -1,11 +1,12 @@
 [package]
-name = "shiftloom"
+name = "bobbin-works"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 description = "Finite-capacity production scheduling: interval-based shift calendars, downtime, site time zones, and bottleneck detection"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/gencodiv/shiftloom"
+repository = "https://github.com/gencodiv/bobbin-works"
 keywords = ["scheduling", "manufacturing", "bottleneck", "theory-of-constraints", "capacity"]
 categories = ["command-line-utilities", "science"]
 

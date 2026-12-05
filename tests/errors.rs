@@ -1,8 +1,8 @@
 //! Error handling and the "no future capacity" case.
 
-use shiftloom::{resolve, schedule, ErrorCode, ScheduleInput};
+use bobbin_works::{resolve, schedule, ErrorCode, ScheduleInput};
 
-fn resolve_json(json: &str) -> Result<shiftloom::model::Resolved, shiftloom::ShiftError> {
+fn resolve_json(json: &str) -> Result<bobbin_works::model::Resolved, bobbin_works::BobbinError> {
     let input: ScheduleInput = serde_json::from_str(json).unwrap();
     resolve(&input)
 }

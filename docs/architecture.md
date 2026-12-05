@@ -1,13 +1,13 @@
-# ShiftLoom ADR-001: Shift, Downtime, and Bottleneck Scheduling Core
+# Bobbin Works ADR-001: Shift, Downtime, and Bottleneck Scheduling Core
 
 - Status: Accepted (proposed)
 - Date: 2026-12-05
 - Driver: founding architecture decision
-- Scope: ShiftLoom, an English open source manufacturing scheduling project
+- Scope: Bobbin Works, an English open source manufacturing scheduling project
 
 ## 1. Goal and problem
 
-ShiftLoom answers one question for a small factory: which resource is the bottleneck, and how does the shift calendar and its downtime change the answer.
+Bobbin Works answers one question for a small factory: which resource is the bottleneck, and how does the shift calendar and its downtime change the answer.
 
 The factory runs shifts, machines stop, and some stops are planned while others are not. A scheduler wants the machine whose capacity cannot cover the demand placed on it, the exact clock time each order runs, and the orders that must wait for the next shift. Getting the clock arithmetic wrong silently corrupts every downstream number.
 
@@ -19,9 +19,9 @@ The bottleneck concept comes from the Theory of Constraints (TOC). Goldratt and 
 
 Buffer management from *The Goal* gives the priority colors. A batch whose elapsed time since release is under one third of the time buffer is green, one third to two thirds is yellow, over two thirds is red, and past due is black. The time buffer starts at half the current lead time.
 
-The downtime vocabulary comes from SEMI E10, which defines six mutually exclusive equipment states: productive (PRD), standby (SBY), engineering (ENG), scheduled downtime (SDT), unscheduled downtime (UDT), and nonscheduled (NST). SEMI E79 builds OEE on top of E10 as availability efficiency times operational efficiency times rate efficiency times quality efficiency, with downtime defined as accumulated time the equipment is not available to perform its intended function. ShiftLoom adopts the E10 state partition and uses only the availability slice of E79. OEE itself is out of scope here.
+The downtime vocabulary comes from SEMI E10, which defines six mutually exclusive equipment states: productive (PRD), standby (SBY), engineering (ENG), scheduled downtime (SDT), unscheduled downtime (UDT), and nonscheduled (NST). SEMI E79 builds OEE on top of E10 as availability efficiency times operational efficiency times rate efficiency times quality efficiency, with downtime defined as accumulated time the equipment is not available to perform its intended function. Bobbin Works adopts the E10 state partition and uses only the availability slice of E79. OEE itself is out of scope here.
 
-The ISA-95 / IEC 62264 level model places manufacturing operations management (MOM) at level 3 between ERP (level 4) and process control (levels 0 through 2). ShiftLoom targets the level 3 scheduling activity and treats levels 0 through 2 as input sources, never as things it implements.
+The ISA-95 / IEC 62264 level model places manufacturing operations management (MOM) at level 3 between ERP (level 4) and process control (levels 0 through 2). Bobbin Works targets the level 3 scheduling activity and treats levels 0 through 2 as input sources, never as things it implements.
 
 ## 3. Grounding: similar open source implementations
 
@@ -29,7 +29,7 @@ frePPLe is the closest reference for the calendar-and-capacity part. It models a
 
 Libre (Spruik) is an open source MES on Grafana, InfluxDB, and Postgres. It pushes machine state into availability and performance buckets and computes OEE with downtime Pareto analysis. OpenMES is an ISA-95 aligned AGPL MES that reports OEE per line and per shift. FoaMES is a Frappe app with a shift-pattern model for OEE. DigitME2's `oee_server` exposes a machine state-change API that rejects setting a machine up with no job via HTTP 409. EDMES splits a factory MES into microservices with MQTT telemetry and an OEE service that opens and closes stops from run-mode signals.
 
-Timefold (the OptaPlanner continuation) models employee shift scheduling as a constraint problem with hard constraints such as no-overlapping-shifts and soft constraints such as fairness. It proves the roster side of shift scheduling, but ShiftLoom does not optimize rosters. The constraint-solver path is an integration point, not the v1 core.
+Timefold (the OptaPlanner continuation) models employee shift scheduling as a constraint problem with hard constraints such as no-overlapping-shifts and soft constraints such as fairness. It proves the roster side of shift scheduling, but Bobbin Works does not optimize rosters. The constraint-solver path is an integration point, not the v1 core.
 
 The timezone and shift-instance semantics come from published shift calendar data models. The recurring guidance is to store the instant in a universal reference, store the IANA zone of the site rather than an offset, store the offset in effect at write time, store the local wall clock string for reconciliation, and materialize shift boundaries as instants rather than recomputing them from a repeating local-time pattern. A night shift's production date is the local date of its start. Spring-forward shortens a nominal 8 hour night shift to 7 real hours and fall-back lengthens it to 9.
 
@@ -58,18 +58,18 @@ The two designs converge on one point. A bucket model becomes correct only when 
 
 ## 5. Decision
 
-ShiftLoom uses Design A, the interval timeline, as its single source of truth.
+Bobbin Works uses Design A, the interval timeline, as its single source of truth.
 
 Every shift, downtime event, and operation is a half-open interval `[start, end)` with an owner. The calendar, available time, load, and bottleneck are all derived from this one interval set. Bucket views exist only as a derived projection for reports, per the principle that a hand-synced second representation is a defect. This is the `model-the-domain` choice: the domain is time on a timeline, so the structure is intervals, not a pile of bucketed scalars.
 
-The time semantics decide it. The task demands exact calendar semantics, and only instants survive a daylight saving transition or a midnight-crossing shift. Bucket arithmetic over wall-clock times does not. Choosing Design B would force ShiftLoom to re-implement Design A inside its buckets to get the DST cases right, which is the `redesign-from-first-principles` smell of bolting fixes onto a wrong base.
+The time semantics decide it. The task demands exact calendar semantics, and only instants survive a daylight saving transition or a midnight-crossing shift. Bucket arithmetic over wall-clock times does not. Choosing Design B would force Bobbin Works to re-implement Design A inside its buckets to get the DST cases right, which is the `redesign-from-first-principles` smell of bolting fixes onto a wrong base.
 
 ## 6. Domain boundaries
 
 In scope:
 
 - Shift definition from a repeating pattern, and the materialized shift instance.
-- Working-time resolution per resource, including holidays and non-scheduled time.
+- Working-time resolution per resource, including downtime and non-scheduled time.
 - Downtime and stop events with classification into planned or unplanned and a reason code.
 - Available and productive time per resource, using the SEMI E10 state partition.
 - Bottleneck identification with the TOC capacity-versus-demand definition.
@@ -81,16 +81,16 @@ Out of scope for v1:
 - Machine connectivity. No MQTT, OPC UA, or Modbus ingestion. Telemetry arrives as already-parsed events at the boundary. That is levels 0 through 2.
 - Constraint-solver optimization. No Timefold-style re-optimization of the schedule. The v1 scheduler is deterministic.
 - OEE beyond the availability slice. Rate and quality efficiencies from SEMI E79 are out. OEE is a downstream consumer of this model, not part of it.
-- Rostering, payroll, and labor law. ShiftLoom schedules machines, not people.
+- Rostering, payroll, and labor law. Bobbin Works schedules machines, not people.
 
 ## 7. Time calendar semantics
 
-The storage rules are exact and redundant on purpose.
+The calendar uses these storage rules.
 
 - The primary sortable value is the instant in UTC. Nothing is ordered by local wall clock.
 - Every site carries an IANA zone name, never a fixed offset. An offset is wrong for part of every year in a DST zone.
-- Every shift and event stores the local wall-clock string it was written with, for reconciliation against paper.
-- The offset in effect at write time is stored, so a record stays explainable after a zone rule change.
+- Shift and downtime inputs carry local wall-clock strings. The resolver converts them to UTC instants through the site zone.
+- Shift instances store UTC instants and the production date. The resolved model retains the IANA zone name, and the original input retains the local wall-clock strings for reconciliation.
 - A record with no zone is rejected. A missing zone is a defect, not a default.
 
 A shift pattern is a template. A shift instance is one materialized half-open interval with a production date. The production date is the local date of the shift start, so a night shift starting 22:00 Saturday belongs to Saturday and does not split across two report days.
@@ -103,15 +103,16 @@ Intervals are half-open throughout. `[start, end)` means the instant `end` belon
 
 ## 8. Bottleneck definition
 
-ShiftLoom uses the TOC definition verbatim. A resource is a bottleneck when its capacity is equal to or less than the demand placed on it.
+Bobbin Works uses the TOC definition verbatim. A resource is a bottleneck when its capacity is equal to or less than the demand placed on it.
 
 Concretely, over one planning horizon:
 
 - Available time per resource is the union of its shift intervals minus its downtime intervals, measured in minutes.
-- Load per resource is the sum of its scheduled operation run durations in the same horizon.
-- Utilization is load divided by available time.
-- The bottleneck is the resource with the highest utilization whose load meets or exceeds available time. The capacity-constraint resource is the drum, and its available minutes are the plant's constrained throughput.
-- When two resources tie, the one with the larger queued load wins. When none meets the threshold, the plant has protective capacity and no bottleneck, and the constraint is market demand.
+- Load per resource is the sum of demanded operation minutes in the same horizon.
+- Demand utilization is load divided by available time. Actual utilization is scheduled work divided by available time and is report-only.
+- The bottleneck is the resource with the highest demand utilization whose load meets or exceeds available time. Positive demand with zero available time has infinite demand utilization. Both ratios are undefined when available time is zero.
+- The capacity-constraint resource is the drum, and its available minutes are the plant's constrained throughput.
+- Exact integer cross-multiplication compares ratios. When two resources tie, the one with the larger excess demand wins, then the resource name. When none meets the threshold, the plant has protective capacity and the constraint is market demand.
 
 The rope releases work only at the drum's rate, and buffer management colors each released order green, yellow, red, or black by its fraction of the time buffer consumed. The time buffer starts at half the current lead time.
 
@@ -172,18 +173,18 @@ Error handling assertions for the fixture:
 - A second downtime on Mill overlapping 09:00 to 09:30 is rejected as overlapping.
 - A downtime on Mill at 20:00, outside the DAY shift interval, is rejected as unattributed.
 - A downtime at local time 02:15 on 2026-03-29 is rejected as a nonexistent local time.
-- Removing the zone from Mill and reloading is rejected before any computation runs.
+- Removing `site.zone` and reloading is rejected before any computation runs.
 
 ## 11. Tradeoffs accepted
 
-- We accept storing redundant time fields, instant plus zone plus wall clock plus offset, in exchange for records that survive zone rule changes and reconcile with paper. The redundancy is the honesty mechanism.
+- We keep local wall-clock strings in the input and UTC instants in the resolved model. The site zone and production date support reconciliation without storing a fixed offset.
 - We accept materializing shift instances ahead of time instead of computing boundaries on demand, in exchange for exact DST and midnight behavior and for a stable join target for events.
 - We accept a derived bucket view rather than a native bucket store, in exchange for never having two representations of the same minutes to keep in sync.
 - We accept the interval model being more complex than a bucket model, in exchange for correct arithmetic on the only cases that corrupt reports, DST and midnight crossings.
 
 ## 12. Open questions and risks
 
-- The time buffer formula, half the current lead time, needs a real lead-time figure. Does ShiftLoom measure lead time itself or accept it as configuration in v1?
+- The time buffer formula, half the current lead time, needs a real lead-time figure. Does Bobbin Works measure lead time itself or accept it as configuration in v1?
 - The reason-code catalog. Which planned and unplanned categories ship as defaults, and how do sites extend them without forking?
 - The rope is exact when the bottleneck is the first operation. When the bottleneck is a middle operation, the rope must offset release by upstream processing time plus the buffer. Does v1 accept that offset as configuration?
 - Unit transfer is assumed in the acceptance example. Does v1 also support batch transfer, and does batch transfer change the downstream fit calculation?
@@ -220,3 +221,51 @@ Time and shift data model references:
 - Sparkrock scheduling help, help.sparkrock.com.
 - "Shift Attribution: Getting a Stop on the Right Shift", spall.cc.
 - "Handling Shift Handovers Across Midnight and DST", iotsensordata.org.
+
+## 15. Corrections after first review
+
+The first public release was reviewed against the worked example and a set of
+adversarial inputs. This section records the corrected semantics; where an
+earlier section and this one disagree, this section wins.
+
+**Demand vs actual utilization.** The bottleneck uses *demand* utilization
+(load / available time) per the TOC definition, exactly as section 8 states.
+*Actual* utilization (scheduled work / available time) is a report-only figure
+that shows how much work the rope released, never a bottleneck input. When a
+resource has no available time, both ratios are undefined and are reported as
+`null` (JSON) / `n/a` (human), never zero. A resource with positive demand and
+zero available time has infinite demand utilization and is the bottleneck; its
+shortfall is its full demand. Section 8 now reads this way and the tie-break is
+exact integer cross-multiplication, not floating point.
+
+**Pause, completion, and the downstream tail.** Drum and downstream units may
+pause across downtime or shift boundaries and resume in later segments. A drum
+unit that cannot finish within the horizon is deferred whole, and its partial
+segments are not released. The downstream timeline applies the same calendar
+rules. A downstream unit that cannot finish within the horizon receives a
+labeled tail beyond the final available interval, with `tail` and
+`spillover_minutes` recording the overrun. In the Berlin fixture, the final
+Drill operation spills 4 minutes and the final Assemble operation spills 2
+minutes past 16:00. Buffer colors use elapsed time from the first start to the
+last finish, including pauses. `scheduled_minutes` counts working time without
+pauses. A 90-minute unit crossing a 30-minute stop therefore has 90 working
+minutes and 120 elapsed minutes.
+
+**Boundary validation.** Unknown fields, duplicate resources, duplicate
+production dates, duplicate reason codes, a partial or duplicated drum sequence,
+a negative time buffer, and a reentrant route are rejected with a
+machine-readable code. Order and demand accumulation reject overflow with
+`ArithmeticOverflow`. Buffer comparisons use i128 intermediates.
+
+**Deferred date.** When `recurring` is true, `next_production_date` is the
+calendar day after the last production date, even on a weekend or holiday. This
+nominal date does not prove that a future shift exists. Set `recurring` to
+`false` to omit the date and schedule deferred work in a later invocation with
+explicit production dates.
+
+**Restart behavior.** The CLI persists no state. Separate invocations with the
+same input produce the same report.
+
+**MSRV.** The dependency set pulls `clap` 4.6, whose `edition = "2024"` requires
+Rust 1.85, so the MSRV is 1.85 (verified with `cargo build --release --locked`
+on Rust 1.85.0), not the earlier unverified 1.74 claim.

@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ErrorCode, ShiftError};
+use crate::error::{BobbinError, ErrorCode};
 
 /// A half-open interval `[start, end)` on the UTC timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,9 +19,9 @@ pub struct Interval {
 
 impl Interval {
     /// Build an interval, rejecting a non-positive duration.
-    pub fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Self, ShiftError> {
+    pub fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Self, BobbinError> {
         if end <= start {
-            return Err(ShiftError::new(
+            return Err(BobbinError::new(
                 ErrorCode::NonPositiveDuration,
                 "interval end must be strictly after its start",
             ));
@@ -65,12 +65,15 @@ pub fn union(intervals: impl IntoIterator<Item = Interval>) -> Vec<Interval> {
 }
 
 /// Subtract a set of intervals from a base set, returning the remainder.
-/// All inputs must be disjoint and sorted; the result is disjoint and sorted.
+/// `base` must be disjoint and sorted. `subtract` is sorted internally and
+/// must be disjoint; the result is disjoint and sorted.
 pub fn difference(base: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
+    let mut subtract: Vec<Interval> = subtract.to_vec();
+    subtract.sort_by_key(|i| i.start);
     let mut out = Vec::new();
     for b in base {
         let mut cur = b.start;
-        for s in subtract {
+        for s in &subtract {
             if s.end <= b.start || s.start >= b.end {
                 continue;
             }

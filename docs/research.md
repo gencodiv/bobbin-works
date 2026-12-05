@@ -1,6 +1,6 @@
 # Research and sources
 
-This file records the research that shaped ShiftLoom and, for each source, the
+This file records the research that shaped Bobbin Works and, for each source, the
 decision it informed. The architecture decision record
 ([`architecture.md`](architecture.md), ADR-001) is the canonical statement;
 this document maps its grounding to primary sources with resolvable links.
@@ -13,7 +13,7 @@ Theory of Constraints.
 - **Eliyahu M. Goldratt and Jeff Cox, _The Goal: A Process of Ongoing
   Improvement_** — defines a bottleneck as "a resource whose capacity is equal
   to or less than the demand placed upon it". Informed the exact bottleneck
-  definition ShiftLoom uses verbatim, and the buffer-management priority colors
+  definition Bobbin Works uses verbatim, and the buffer-management priority colors
   (green / yellow / red / black).
 - **Eliyahu M. Goldratt and Robert E. Fox, _Drums, Buffers and Ropes_**, in
   *The Theory of Constraints and its Implications for Management and Accounting*.
@@ -44,7 +44,7 @@ Theory of Constraints.
 - **ISA-95 / IEC 62264, _Enterprise-Control System Integration_**,
   <https://www.isa.org/standards-and-publications/isa-standards/isa-95-resource-page>.
   Places manufacturing operations management (level 3) between ERP (level 4) and
-  process control (levels 0–2). Informed the scope decision that ShiftLoom is a
+  process control (levels 0–2). Informed the scope decision that Bobbin Works is a
   level-3 scheduler that treats levels 0–2 as input sources, never as things it
   implements.
 

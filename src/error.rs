@@ -28,6 +28,10 @@ pub enum ErrorCode {
     UnsupportedCapacity,
     /// The bottleneck is a middle operation, whose timeline is out of v1 scope.
     UnsupportedTimeline,
+    /// A route revisits a resource; reentrant routes are out of v1 scope.
+    UnsupportedRoute,
+    /// Order or demand arithmetic overflowed the supported range.
+    ArithmeticOverflow,
 }
 
 impl ErrorCode {
@@ -42,6 +46,8 @@ impl ErrorCode {
             ErrorCode::InvalidInput => "InvalidInput",
             ErrorCode::UnsupportedCapacity => "UnsupportedCapacity",
             ErrorCode::UnsupportedTimeline => "UnsupportedTimeline",
+            ErrorCode::UnsupportedRoute => "UnsupportedRoute",
+            ErrorCode::ArithmeticOverflow => "ArithmeticOverflow",
         }
     }
 }
@@ -49,16 +55,16 @@ impl ErrorCode {
 /// A typed error carrying a code, a human message, and the resource and zone
 /// that produced it when relevant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShiftError {
+pub struct BobbinError {
     pub code: ErrorCode,
     pub message: String,
     pub resource: Option<String>,
     pub zone: Option<String>,
 }
 
-impl ShiftError {
+impl BobbinError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        ShiftError {
+        BobbinError {
             code,
             message: message.into(),
             resource: None,
@@ -77,7 +83,7 @@ impl ShiftError {
     }
 }
 
-impl fmt::Display for ShiftError {
+impl fmt::Display for BobbinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code.as_str(), self.message)?;
         if let Some(r) = &self.resource {
@@ -90,4 +96,4 @@ impl fmt::Display for ShiftError {
     }
 }
 
-impl std::error::Error for ShiftError {}
+impl std::error::Error for BobbinError {}

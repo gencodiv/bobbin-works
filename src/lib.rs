@@ -1,6 +1,6 @@
-//! ShiftLoom: finite-capacity production scheduling.
+//! Bobbin Works: finite-capacity production scheduling.
 //!
-//! ShiftLoom answers one question for a small factory: which resource is the
+//! Bobbin Works answers one question for a small factory: which resource is the
 //! bottleneck, and how does the shift calendar and its downtime change the
 //! answer. Every time fact is a half-open interval `[start, end)` on a
 //! continuous UTC timeline. Shifts materialize from repeating patterns through
@@ -18,6 +18,6 @@ pub mod report;
 pub mod schedule;
 pub mod zone;
 
-pub use error::{ErrorCode, ShiftError};
+pub use error::{BobbinError, ErrorCode};
 pub use model::{resolve, DowntimeCategory, ScheduleInput};
 pub use schedule::{buffer_color, schedule, BufferColor, ScheduleOutput};

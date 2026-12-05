@@ -1,9 +1,9 @@
 //! Daylight-saving elapsed times.
 
+use bobbin_works::calendar::{materialize, ShiftPattern};
+use bobbin_works::zone::Fold;
 use chrono::{NaiveDate, NaiveTime};
 use chrono_tz::Tz;
-use shiftloom::calendar::{materialize, ShiftPattern};
-use shiftloom::zone::Fold;
 
 fn berlin() -> Tz {
     "Europe/Berlin".parse().unwrap()
