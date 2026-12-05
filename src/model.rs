@@ -1,0 +1,534 @@
+//! Input model and resolution into a trusted internal representation.
+//!
+//! Validation lives at the boundary: `resolve` turns raw JSON input into a
+//! `Resolved` value in which types are trusted and logic is pure.
+
+use std::collections::BTreeMap;
+
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+
+use crate::calendar::{materialize, ShiftInstance, ShiftPattern};
+use crate::error::{BobbinError, ErrorCode};
+use crate::interval::Interval;
+use crate::zone::{resolve_required, Fold};
+
+/// A planned or unplanned stop category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DowntimeCategory {
+    Planned,
+    Unplanned,
+}
+
+impl DowntimeCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DowntimeCategory::Planned => "planned",
+            DowntimeCategory::Unplanned => "unplanned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteInput {
+    pub name: String,
+    pub zone: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShiftPatternInput {
+    pub name: String,
+    /// Local wall-clock start, `HH:MM` or `HH:MM:SS`.
+    pub start: String,
+    /// Local wall-clock end, `HH:MM` or `HH:MM:SS`.
+    pub end: String,
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DowntimeInput {
+    pub resource: String,
+    /// Local wall-clock start in the site zone, `YYYY-MM-DDTHH:MM:SS`.
+    pub start: String,
+    /// Local wall-clock end in the site zone, `YYYY-MM-DDTHH:MM:SS`.
+    pub end: String,
+    pub reason: String,
+    pub category: DowntimeCategory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonCodeInput {
+    pub code: String,
+    pub category: DowntimeCategory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteStep {
+    pub resource: String,
+    pub minutes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Product {
+    pub name: String,
+    pub route: Vec<RouteStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Order {
+    pub product: String,
+    pub quantity: u64,
+}
+
+/// The full schedule input, in JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleInput {
+    pub site: SiteInput,
+    pub production_dates: Vec<NaiveDate>,
+    pub shifts: Vec<ShiftPatternInput>,
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub downtime: Vec<DowntimeInput>,
+    #[serde(default)]
+    pub reason_codes: Vec<ReasonCodeInput>,
+    pub products: Vec<Product>,
+    pub orders: Vec<Order>,
+    /// Explicit drum sequence of product names; defaults to order of first appearance.
+    #[serde(default)]
+    pub sequence: Vec<String>,
+    /// Optional time-buffer minutes; defaults to half the drum makespan.
+    #[serde(default)]
+    pub time_buffer_minutes: Option<i64>,
+    /// When true, deferred work targets the next production date after the
+    /// horizon. When false, deferred work has no eligible future shift.
+    #[serde(default = "default_true")]
+    pub recurring: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A downtime event resolved to UTC instants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDowntime {
+    pub resource: String,
+    pub interval: Interval,
+    pub reason: String,
+    pub category: DowntimeCategory,
+}
+
+/// The trusted internal model produced by [`resolve`].
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub site_name: String,
+    pub zone_name: String,
+    pub zone: Tz,
+    pub shift_patterns: Vec<ShiftPattern>,
+    pub shift_instances: Vec<ShiftInstance>,
+    pub resources: Vec<String>,
+    pub downtime: Vec<ResolvedDowntime>,
+    pub products: BTreeMap<String, Product>,
+    /// product name -> quantity, merged across duplicate orders.
+    pub orders: BTreeMap<String, u64>,
+    /// The drum sequence of product names.
+    pub sequence: Vec<String>,
+    pub time_buffer_minutes: Option<i64>,
+    pub recurring: bool,
+    /// Last materialized production date (for the next-production-date of deferred work).
+    pub last_production_date: NaiveDate,
+}
+
+fn parse_time(s: &str) -> Result<NaiveTime, BobbinError> {
+    NaiveTime::parse_from_str(s, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M:%S"))
+        .map_err(|_| {
+            BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid time '{}' (expected HH:MM or HH:MM:SS)", s),
+            )
+        })
+}
+
+fn parse_local_datetime(s: &str) -> Result<NaiveDateTime, BobbinError> {
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").map_err(|_| {
+        BobbinError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "invalid local datetime '{}' (expected YYYY-MM-DDTHH:MM:SS)",
+                s
+            ),
+        )
+    })
+}
+
+/// Resolve raw input into the trusted model, validating at the boundary.
+pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
+    let zone: Tz = input.site.zone.parse().map_err(|_| {
+        BobbinError::new(
+            ErrorCode::InvalidZone,
+            format!("unknown IANA zone '{}'", input.site.zone),
+        )
+        .zone(&input.site.zone)
+    })?;
+
+    if input.resources.is_empty() {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            "at least one resource is required",
+        ));
+    }
+    {
+        let mut seen: std::collections::BTreeSet<&str> = Default::default();
+        for r in &input.resources {
+            if !seen.insert(r.as_str()) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("duplicate resource '{}'", r),
+                ));
+            }
+        }
+    }
+    if input.production_dates.is_empty() {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            "at least one production date is required",
+        ));
+    }
+    {
+        let mut seen: std::collections::BTreeSet<NaiveDate> = Default::default();
+        for d in &input.production_dates {
+            if !seen.insert(*d) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("duplicate production date '{}'", d),
+                ));
+            }
+        }
+    }
+    if let Some(buf) = input.time_buffer_minutes {
+        if buf < 0 {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("time_buffer_minutes must be non-negative, got {}", buf),
+            ));
+        }
+    }
+
+    // Shift patterns.
+    let mut shift_patterns = Vec::with_capacity(input.shifts.len());
+    let mut seen_patterns: std::collections::BTreeSet<String> = Default::default();
+    for sp in &input.shifts {
+        if sp.resources.is_empty() {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("shift '{}' lists no resources", sp.name),
+            ));
+        }
+        if !seen_patterns.insert(sp.name.clone()) {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("duplicate shift name '{}'", sp.name),
+            ));
+        }
+        for r in &sp.resources {
+            if !input.resources.iter().any(|x| x == r) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("shift '{}' references unknown resource '{}'", sp.name, r),
+                ));
+            }
+        }
+        shift_patterns.push(ShiftPattern {
+            name: sp.name.clone(),
+            start: parse_time(&sp.start)?,
+            end: parse_time(&sp.end)?,
+            resources: sp.resources.clone(),
+        });
+    }
+    if shift_patterns.is_empty() {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            "at least one shift is required",
+        ));
+    }
+
+    // Reason codes.
+    let mut reason_codes: BTreeMap<String, DowntimeCategory> = BTreeMap::new();
+    for rc in &input.reason_codes {
+        if reason_codes.insert(rc.code.clone(), rc.category).is_some() {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("duplicate reason code '{}'", rc.code),
+            ));
+        }
+    }
+
+    // Materialize shift instances across the horizon.
+    let mut shift_instances = Vec::new();
+    for &date in &input.production_dates {
+        for sp in &shift_patterns {
+            shift_instances.push(materialize(sp, date, &zone, &input.site.zone, Fold::First)?);
+        }
+    }
+
+    // Resolve downtime.
+    let mut downtime = Vec::with_capacity(input.downtime.len());
+    for d in &input.downtime {
+        if !input.resources.iter().any(|r| r == &d.resource) {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("downtime references unknown resource '{}'", d.resource),
+            )
+            .resource(&d.resource));
+        }
+        let category = match reason_codes.get(&d.reason) {
+            Some(c) => *c,
+            None => {
+                return Err(BobbinError::new(
+                    ErrorCode::UnknownReasonCode,
+                    format!("unknown reason code '{}'", d.reason),
+                )
+                .resource(&d.resource))
+            }
+        };
+        if category != d.category {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "reason code '{}' is {}, but downtime declares {}",
+                    d.reason,
+                    category.as_str(),
+                    d.category.as_str()
+                ),
+            )
+            .resource(&d.resource));
+        }
+        let start_local = parse_local_datetime(&d.start)?;
+        let end_local = parse_local_datetime(&d.end)?;
+        let start = resolve_required(&zone, start_local, Fold::First, &input.site.zone)?;
+        let end = resolve_required(&zone, end_local, Fold::First, &input.site.zone)?;
+        let interval = Interval::new(start, end)
+            .map_err(|e| e.resource(&d.resource).zone(&input.site.zone))?;
+        downtime.push(ResolvedDowntime {
+            resource: d.resource.clone(),
+            interval,
+            reason: d.reason.clone(),
+            category,
+        });
+    }
+
+    downtime.sort_by_key(|d| d.interval.start);
+
+    // Overlap validation: downtime events on the same resource must not overlap.
+    for i in 0..downtime.len() {
+        for j in (i + 1)..downtime.len() {
+            let a = &downtime[i];
+            let b = &downtime[j];
+            if a.resource == b.resource && a.interval.overlaps(&b.interval) {
+                return Err(BobbinError::new(
+                    ErrorCode::OverlappingDowntime,
+                    format!("downtime '{}' overlaps downtime '{}'", a.reason, b.reason),
+                )
+                .resource(&a.resource)
+                .zone(&input.site.zone));
+            }
+        }
+    }
+
+    // Unattributed validation: downtime must be fully inside an available shift
+    // interval of its resource.
+    for d in &downtime {
+        let covered = shift_instances
+            .iter()
+            .filter(|s| s.resources.iter().any(|r| r == &d.resource))
+            .any(|s| {
+                let iv = s.interval();
+                iv.start <= d.interval.start && d.interval.end <= iv.end
+            });
+        if !covered {
+            return Err(BobbinError::new(
+                ErrorCode::UnattributedEvent,
+                format!(
+                    "downtime '{}' ({}) is not inside an available shift of '{}'",
+                    d.reason, d.interval.start, d.resource
+                ),
+            )
+            .resource(&d.resource)
+            .zone(&input.site.zone));
+        }
+    }
+
+    // Products and routes.
+    let mut products = BTreeMap::new();
+    for p in &input.products {
+        if p.route.is_empty() {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("product '{}' has an empty route", p.name),
+            ));
+        }
+        let mut route_resources: std::collections::BTreeSet<&str> = Default::default();
+        for step in &p.route {
+            if step.minutes == 0 {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "product '{}' has a zero-length route step on '{}'",
+                        p.name, step.resource
+                    ),
+                ));
+            }
+            if step.minutes > i64::MAX as u64 {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "product '{}' route step on '{}' exceeds the supported duration",
+                        p.name, step.resource
+                    ),
+                ));
+            }
+            if !input.resources.iter().any(|r| r == &step.resource) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "product '{}' route references unknown resource '{}'",
+                        p.name, step.resource
+                    ),
+                ));
+            }
+            if !route_resources.insert(step.resource.as_str()) {
+                return Err(BobbinError::new(
+                    ErrorCode::UnsupportedRoute,
+                    format!(
+                        "product '{}' route revisits resource '{}'; reentrant routes are out of v1 scope",
+                        p.name, step.resource
+                    ),
+                )
+                .resource(&step.resource));
+            }
+        }
+        if products.insert(p.name.clone(), p.clone()).is_some() {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("duplicate product '{}'", p.name),
+            ));
+        }
+    }
+
+    // Orders.
+    let mut orders: BTreeMap<String, u64> = BTreeMap::new();
+    for o in &input.orders {
+        if o.quantity == 0 {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("order for '{}' has zero quantity", o.product),
+            ));
+        }
+        if !products.contains_key(&o.product) {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("order references unknown product '{}'", o.product),
+            ));
+        }
+        let quantity = orders.entry(o.product.clone()).or_insert(0);
+        *quantity = quantity.checked_add(o.quantity).ok_or_else(|| {
+            BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                format!(
+                    "order quantity for '{}' overflows the supported range",
+                    o.product
+                ),
+            )
+        })?;
+    }
+    if orders.is_empty() {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            "at least one order is required",
+        ));
+    }
+
+    // Drum sequence.
+    let sequence: Vec<String> = if input.sequence.is_empty() {
+        // Order of first appearance in `orders`.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut seq = Vec::new();
+        for o in &input.orders {
+            if seen.insert(o.product.clone()) {
+                seq.push(o.product.clone());
+            }
+        }
+        seq
+    } else {
+        input.sequence.clone()
+    };
+    for name in &sequence {
+        if !products.contains_key(name) {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("sequence references unknown product '{}'", name),
+            ));
+        }
+        if !orders.contains_key(name) {
+            return Err(BobbinError::new(
+                ErrorCode::InvalidInput,
+                format!("sequence product '{}' has no order", name),
+            ));
+        }
+    }
+    // The drum sequence must be a permutation of the ordered products: no
+    // duplicates and no omission, so no order is silently dropped or doubled.
+    {
+        let mut seen: std::collections::BTreeSet<&str> = Default::default();
+        for name in &sequence {
+            if !seen.insert(name.as_str()) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("sequence lists product '{}' more than once", name),
+                ));
+            }
+        }
+        for name in orders.keys() {
+            if !seen.contains(name.as_str()) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("sequence omits product '{}' which has an order", name),
+                ));
+            }
+        }
+    }
+
+    let last_production_date = *input
+        .production_dates
+        .iter()
+        .max()
+        .expect("non-empty checked above");
+
+    Ok(Resolved {
+        site_name: input.site.name.clone(),
+        zone_name: input.site.zone.clone(),
+        zone,
+        shift_patterns,
+        shift_instances,
+        resources: input.resources.clone(),
+        downtime,
+        products,
+        orders,
+        sequence,
+        time_buffer_minutes: input.time_buffer_minutes,
+        recurring: input.recurring,
+        last_production_date,
+    })
+}
