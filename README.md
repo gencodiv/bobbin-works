@@ -201,8 +201,11 @@ error code rather than silently corrected:
   partial work.
 - **Downstream** operations also pause across the resource's own downtime and
   shift boundaries. If the horizon cannot finish a downstream unit, its remaining
-  work appears in a labeled tail after the final available interval. The `tail`
-  flag and `spillover_minutes` make that overrun visible.
+  work appears in a labeled tail starting at the resource's final shift end
+  after all declared downtime with precedence preserved. Out-of-range tail
+  durations are rejected with `ArithmeticOverflow`; the `tail` flag and
+  `spillover_minutes` record the overrun, and aggregate minute totals truncate
+  to whole minutes.
 - Intervals are half-open `[start, end)`. Adjacent intervals neither overlap nor
   leave a zero-width gap.
 
