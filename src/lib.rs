@@ -1,0 +1,23 @@
+//! ShiftLoom: finite-capacity production scheduling.
+//!
+//! ShiftLoom answers one question for a small factory: which resource is the
+//! bottleneck, and how does the shift calendar and its downtime change the
+//! answer. Every time fact is a half-open interval `[start, end)` on a
+//! continuous UTC timeline. Shifts materialize from repeating patterns through
+//! an IANA zone (so daylight saving is exact), downtime is an interval with a
+//! reason code, available time is the shift union minus downtime, load is the
+//! sum of demanded operation minutes, and the bottleneck is the resource whose
+//! load meets or exceeds its available time.
+
+pub mod calendar;
+pub mod capacity;
+pub mod error;
+pub mod interval;
+pub mod model;
+pub mod report;
+pub mod schedule;
+pub mod zone;
+
+pub use error::{ErrorCode, ShiftError};
+pub use model::{resolve, DowntimeCategory, ScheduleInput};
+pub use schedule::{buffer_color, schedule, BufferColor, ScheduleOutput};
