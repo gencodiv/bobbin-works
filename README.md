@@ -31,8 +31,6 @@ definition).
 
 Bobbin Works ships as a Rust library and a command-line tool.
 
-> **Status:** Pre-release (stacked on [PR #1](https://github.com/gencodiv/bobbin-works/pull/1); not yet published on crates.io). Install from the release branch source checkout below.
-
 ## Install
 
 Requires a stable Rust toolchain. Developed and tested against **Rust 1.99.0**;
@@ -40,14 +38,21 @@ the minimum supported Rust version (MSRV) is **1.85** (the `clap` 4.6 dependency
 uses `edition = "2024"`, which requires Rust 1.85; verified with
 `cargo build --release --locked` on Rust 1.85.0).
 
+Install directly from the `main` branch:
+
+```bash
+cargo install --git https://github.com/gencodiv/bobbin-works --locked
+```
+
+Or clone and build from a local checkout:
+
 ```bash
 git clone https://github.com/gencodiv/bobbin-works
 cd bobbin-works
-git checkout feat/shiftloom-first-release
 cargo install --path . --locked
 ```
 
-Or, from crates.io once published:
+Or, from crates.io once published (not yet published):
 
 ```bash
 cargo install bobbin-works --locked
@@ -195,10 +200,14 @@ error code rather than silently corrected:
 - Both utilization figures are **`null`** in JSON (and `n/a` in the human
   report) when a resource has no available time; a ratio with a zero divisor is
   undefined, not zero.
-- The **drum schedule** is minute-exact. A unit may pause across downtime or a
-  shift boundary and resume in a later segment. If the horizon cannot finish the
-  whole unit, the drum defers that unit and all later units without releasing the
-  partial work.
+- The **drum schedule** is exact to the second. Timestamps keep their accepted
+  precision; work consumes the exact available instants, so a unit may pause
+  across downtime or a shift boundary — including mid-unit at a second-precision
+  boundary — and resume in a later segment. Capacity and the schedule sum the
+  same working durations: a zero shortfall always means the work fits. Minute
+  counters in the reports truncate only at the aggregate. If the horizon cannot
+  finish the whole unit, the drum defers that unit and all later units without
+  releasing the partial work.
 - **Downstream** operations also pause across the resource's own downtime and
   shift boundaries. If the horizon cannot finish a downstream unit, its remaining
   work appears in a labeled tail starting at the resource's final shift end
@@ -251,7 +260,7 @@ Out of scope for v1:
 - OEE beyond the availability slice.
 - Rostering/payroll/labor law.
 - Resources with concurrency > 1 (one job at a time is assumed).
-- A **bottleneck that is a middle operation**: the minute-exact drum timeline
+- A **bottleneck that is a middle operation**: the exact drum timeline
   requires the bottleneck to be the first operation of every product's route
   (the standard Drum-Buffer-Rope case). Capacity and bottleneck detection are
   always computed; the downstream unit-transfer timeline follows resources after

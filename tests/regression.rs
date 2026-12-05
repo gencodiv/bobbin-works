@@ -715,3 +715,265 @@ fn subminute_downtime_removes_exact_whole_minutes() {
     let rows = bobbin_works::capacity::capacity(&resolved).unwrap();
     assert_eq!(rows[0].available_minutes, 450);
 }
+
+/// Two 9.5-minute downtimes starting at :30 seconds inside a 120-minute shift.
+/// Exact available time is 101 minutes; demand is 101 one-minute units.
+fn seconds_offset_downtime_fixture() -> String {
+    r#"{
+      "site": { "name": "X", "zone": "UTC" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [ { "name": "S", "start": "00:00", "end": "02:00", "resources": ["M"] } ],
+      "resources": ["M"],
+      "reason_codes": [ { "code": "BR", "category": "planned" } ],
+      "downtime": [
+        { "resource": "M", "start": "2026-01-05T00:10:30", "end": "2026-01-05T00:20:00", "reason": "BR", "category": "planned" },
+        { "resource": "M", "start": "2026-01-05T00:40:30", "end": "2026-01-05T00:50:00", "reason": "BR", "category": "planned" }
+      ],
+      "products": [ { "name": "A", "route": [ { "resource": "M", "minutes": 1 } ] } ],
+      "orders": [ { "product": "A", "quantity": 101 } ],
+      "sequence": ["A"]
+    }"#
+    .to_string()
+}
+
+#[test]
+fn seconds_offset_downtime_defers_nothing_when_shortfall_is_zero() {
+    // Capacity aggregates exact instants (101 min available, 101 demanded,
+    // shortfall 0), so the drum must place all 101 units. Consumption that
+    // truncates each available fragment to whole minutes strands 30 seconds
+    // per pause boundary and defers one unit the plant has capacity for.
+    let resolved = resolve_json(&seconds_offset_downtime_fixture()).unwrap();
+    let out = schedule(&resolved).unwrap();
+    let row = out.capacity.iter().find(|r| r.resource == "M").unwrap();
+    assert_eq!(row.available_minutes, 101);
+    assert_eq!(row.demand_minutes, 101);
+    assert_eq!(out.shortfall_minutes, 0);
+    assert!(
+        out.deferred.is_empty(),
+        "shortfall is zero but work deferred: {:?}",
+        out.deferred
+    );
+    assert_eq!(row.scheduled_minutes, 101);
+    assert_eq!(out.drum.operations.len(), 101);
+}
+
+#[test]
+fn seconds_offset_downtime_preserves_instants_across_mid_unit_segments() {
+    // The accepted :30-second downtime timestamps survive into the schedule:
+    // unit 11 pauses mid-unit at 00:10:30 and resumes at 00:20:00, and every
+    // unit's segments sum to exactly 60 seconds of working time.
+    use chrono::TimeZone;
+    let resolved = resolve_json(&seconds_offset_downtime_fixture()).unwrap();
+    let out = schedule(&resolved).unwrap();
+    let ops = &out.drum.operations;
+    assert_eq!(ops.len(), 101);
+    for op in ops {
+        let secs: i64 = op
+            .segments
+            .iter()
+            .map(|s| (s.end - s.start).num_seconds())
+            .sum();
+        assert_eq!(secs, 60, "unit {} must work exactly 60 seconds", op.unit);
+    }
+    let split = ops
+        .iter()
+        .find(|o| o.segments.len() == 2)
+        .expect("one unit pauses mid-unit across the first downtime");
+    assert_eq!(split.unit, 11);
+    assert_eq!(
+        split.segments[0].end,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 0, 10, 30).unwrap(),
+        "the pause boundary keeps the accepted :30-second instant"
+    );
+    assert_eq!(
+        split.segments[1].start,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 0, 20, 0).unwrap()
+    );
+    // The final unit finishes exactly at the shift end: 101 minutes of work
+    // plus 19 minutes of downtime is the whole 120-minute shift.
+    let last = ops.last().unwrap();
+    assert_eq!(
+        last.end,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 2, 0, 0).unwrap()
+    );
+}
+
+/// One 60-minute shift with drum (M) and downstream (Z) availability each
+/// fragmented into pieces totaling exactly 220 seconds by second-precision
+/// downtime. Drum demand is 4 one-minute units; 220 seconds fits 3.
+fn fragmented_220_seconds_fixture() -> String {
+    r#"{
+      "site": { "name": "X", "zone": "UTC" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [ { "name": "S", "start": "00:00", "end": "01:00", "resources": ["M", "Z"] } ],
+      "resources": ["M", "Z"],
+      "reason_codes": [ { "code": "BR", "category": "planned" } ],
+      "downtime": [
+        { "resource": "M", "start": "2026-01-05T00:01:00", "end": "2026-01-05T00:02:30", "reason": "BR", "category": "planned" },
+        { "resource": "M", "start": "2026-01-05T00:04:10", "end": "2026-01-05T00:05:20", "reason": "BR", "category": "planned" },
+        { "resource": "M", "start": "2026-01-05T00:06:20", "end": "2026-01-05T01:00:00", "reason": "BR", "category": "planned" },
+        { "resource": "Z", "start": "2026-01-05T00:00:00", "end": "2026-01-05T00:00:40", "reason": "BR", "category": "planned" },
+        { "resource": "Z", "start": "2026-01-05T00:01:20", "end": "2026-01-05T00:03:00", "reason": "BR", "category": "planned" },
+        { "resource": "Z", "start": "2026-01-05T00:04:40", "end": "2026-01-05T00:05:00", "reason": "BR", "category": "planned" },
+        { "resource": "Z", "start": "2026-01-05T00:06:20", "end": "2026-01-05T01:00:00", "reason": "BR", "category": "planned" }
+      ],
+      "products": [ { "name": "A", "route": [ { "resource": "M", "minutes": 1 }, { "resource": "Z", "minutes": 1 } ] } ],
+      "orders": [ { "product": "A", "quantity": 4 } ],
+      "sequence": ["A"]
+    }"#
+    .to_string()
+}
+
+fn segment_seconds(op: &bobbin_works::schedule::OperationRecord) -> i64 {
+    op.segments
+        .iter()
+        .map(|s| (s.end - s.start).num_seconds())
+        .sum()
+}
+
+#[test]
+fn fragmented_220_seconds_drum_and_downstream_consume_exactly() {
+    use chrono::TimeZone;
+    let resolved = resolve_json(&fragmented_220_seconds_fixture()).unwrap();
+    let out = schedule(&resolved).unwrap();
+
+    // 220 seconds truncate to 3 whole minutes at the aggregate on both
+    // resources; the drum's shortfall is the one unit that cannot fit.
+    let m = out.capacity.iter().find(|r| r.resource == "M").unwrap();
+    let z = out.capacity.iter().find(|r| r.resource == "Z").unwrap();
+    assert_eq!(m.available_minutes, 3);
+    assert_eq!(z.available_minutes, 3);
+    assert_eq!(out.bottleneck.as_deref(), Some("M"));
+    assert_eq!(out.shortfall_minutes, 1);
+
+    // Drum: 3 units released (180 seconds), the 4th deferred whole.
+    assert_eq!(out.drum.operations.len(), 3);
+    assert_eq!(m.scheduled_minutes, 3);
+    assert_eq!(out.deferred.len(), 1);
+    assert_eq!(out.deferred[0].quantity, 1);
+    assert_eq!(out.deferred[0].minutes, 1);
+    // Unit 3 splits mid-unit across the 40-second fragment remainder: it
+    // takes [00:03:30, 00:04:10) and resumes [00:05:20, 00:05:40).
+    let u3 = &out.drum.operations[2];
+    assert_eq!(u3.segments.len(), 2);
+    assert_eq!(segment_seconds(u3), 60);
+    assert_eq!(
+        u3.segments[0].end,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 0, 4, 10).unwrap()
+    );
+
+    // Downstream: every released unit works exactly 60 seconds against its
+    // own fragmented 220 seconds, including across pauses and its tail.
+    let z_ops = &out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Z")
+        .unwrap()
+        .operations;
+    assert_eq!(z_ops.len(), 3);
+    for op in z_ops {
+        assert_eq!(segment_seconds(op), 60, "unit {} on Z", op.unit);
+    }
+    // Unit 1 consumes the 20-second remainder of the first fragment after
+    // precedence pushes its start to the drum finish, then resumes.
+    assert_eq!(z_ops[0].segments.len(), 2);
+    assert_eq!(
+        z_ops[0].segments[0].start,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 0, 1, 0).unwrap()
+    );
+    // Unit 3 places 40 seconds inside the calendar and spills the remaining
+    // 20 seconds into a tail at the shift end; consumed plus tail sum to the
+    // full unit duration.
+    let z3 = &z_ops[2];
+    assert!(z3.tail);
+    assert_eq!(
+        z3.spillover_minutes, 0,
+        "20 seconds truncate at the aggregate"
+    );
+    assert_eq!(
+        z3.segments.last().unwrap().start,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 1, 0, 0).unwrap(),
+        "the tail starts at the shift end, after all declared downtime"
+    );
+    assert_eq!(z.scheduled_minutes, 3);
+}
+
+#[test]
+fn subminute_fragments_stay_consistent_across_a_shift_boundary() {
+    use chrono::TimeZone;
+    // Two 3-minute shifts. S1 loses 30 seconds to downtime, S2 loses 15.
+    // Exact available time is 315 seconds (5.25 minutes, 5 at the aggregate);
+    // demand is 5 one-minute units, so the shortfall is zero and every unit
+    // must fit, with units pausing mid-unit at the downtime and at the
+    // shift boundary itself.
+    let json = r#"{
+      "site": { "name": "X", "zone": "UTC" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [
+        { "name": "S1", "start": "00:00", "end": "00:03", "resources": ["M"] },
+        { "name": "S2", "start": "06:00", "end": "06:03", "resources": ["M"] }
+      ],
+      "resources": ["M"],
+      "reason_codes": [ { "code": "BR", "category": "planned" } ],
+      "downtime": [
+        { "resource": "M", "start": "2026-01-05T00:01:30", "end": "2026-01-05T00:02:00", "reason": "BR", "category": "planned" },
+        { "resource": "M", "start": "2026-01-05T06:00:45", "end": "2026-01-05T06:01:00", "reason": "BR", "category": "planned" }
+      ],
+      "products": [ { "name": "A", "route": [ { "resource": "M", "minutes": 1 } ] } ],
+      "orders": [ { "product": "A", "quantity": 5 } ],
+      "sequence": ["A"]
+    }"#;
+    let resolved = resolve_json(json).unwrap();
+    let out = schedule(&resolved).unwrap();
+    let m = out.capacity.iter().find(|r| r.resource == "M").unwrap();
+    assert_eq!(m.available_minutes, 5);
+    assert_eq!(m.demand_minutes, 5);
+    assert_eq!(out.shortfall_minutes, 0);
+    assert!(out.deferred.is_empty());
+    assert_eq!(m.scheduled_minutes, 5);
+
+    let ops = &out.drum.operations;
+    assert_eq!(ops.len(), 5);
+    for op in ops {
+        assert_eq!(segment_seconds(op), 60, "unit {}", op.unit);
+    }
+    // Unit 3 carries the last 30 seconds of S1 across the boundary into S2:
+    // [00:02:30, 00:03:00) then [06:00:00, 06:00:30).
+    let u3 = &ops[2];
+    assert_eq!(u3.segments.len(), 2);
+    assert_eq!(
+        u3.segments[0].end,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 0, 3, 0).unwrap(),
+        "the first segment ends exactly at the S1 shift end"
+    );
+    assert_eq!(
+        u3.segments[1].start,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 6, 0, 0).unwrap(),
+        "the second segment starts exactly at the S2 shift start"
+    );
+    // The 5 units consume 300 of the 315 available seconds; the final unit
+    // ends 15 seconds before the S2 shift end and nothing defers.
+    assert_eq!(
+        ops.last().unwrap().end,
+        chrono::Utc.with_ymd_and_hms(2026, 1, 5, 6, 2, 45).unwrap()
+    );
+}
+
+#[test]
+fn enormous_drum_unit_is_deferred_whole() {
+    for minutes in [307445734561826161_i64, 307445734561825861] {
+        let input = serde_json::json!({
+            "site": {"name": "Plant", "zone": "UTC"},
+            "production_dates": ["2026-01-05"],
+            "shifts": [{"name": "Day", "start": "08:00", "end": "16:00", "resources": ["M"]}],
+            "resources": ["M"],
+            "products": [{"name": "A", "route": [{"resource":"M","minutes": minutes}]}],
+            "orders": [{"product":"A","quantity":1}],
+            "sequence": ["A"]
+        });
+        let result = schedule(&resolve_json(&input.to_string()).unwrap()).unwrap();
+        assert!(result.released.is_empty());
+        assert_eq!(result.deferred[0].minutes, minutes);
+        assert_eq!(result.deferred[0].quantity, 1);
+    }
+}
