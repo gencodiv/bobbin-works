@@ -45,7 +45,10 @@ pub struct BalanceInput {
     /// Available production time per shift, in minutes.
     pub available_shift_minutes: f64,
     /// Target units per day. Exactly one of `target_daily_output` and
-    /// `takt_time_minutes` must be given.
+    /// `takt_time_minutes` must be given. With `available_shift_minutes` this
+    /// models a single shift per day: the target is demanded within that one
+    /// shift. For multiple shifts, pass the total daily available minutes or
+    /// an explicit takt.
     #[serde(default)]
     pub target_daily_output: Option<u64>,
     /// Explicit takt time in minutes, overriding the target-derived takt.
@@ -456,7 +459,7 @@ pub fn balance(input: &BalanceInput) -> Result<BalanceOutput, BobbinError> {
                     return Err(BobbinError::new(
                         ErrorCode::InfeasibleBalance,
                         format!(
-                            "station_count {} is infeasible: precedence and machine compatibility require at least {} stations",
+                            "station_count {} is infeasible: the RPW heuristic assignment needs {} stations",
                             limit,
                             stations.len() + 1
                         ),

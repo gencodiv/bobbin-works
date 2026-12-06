@@ -338,7 +338,11 @@ an input without `changeovers` produces byte-identical output to ADR-001, and th
   with ADR-001's exclusion of constraint-solver optimization.
 
 Takt time is the standard lean ratio of available production time to customer
-demand: `takt = available_shift_minutes / target_daily_output`. The bottleneck
+demand: `takt = available_shift_minutes / target_daily_output`. This models a
+**single shift per day**: `available_shift_minutes` is the production time of
+that one shift and `target_daily_output` is the number of units demanded within
+it. For a multi-shift day, pass the total available minutes of all shifts as
+`available_shift_minutes`, or set `takt_time_minutes` explicitly. The bottleneck
 station is the one with the largest cycle time; line balance efficiency is
 `sum(smv) / (stations * bottleneck_cycle_time)` and balance delay is its
 complement. These are the textbook SALBP reporting quantities, used verbatim.
@@ -379,6 +383,19 @@ comparison and both utilization ratios use that total. `demand_minutes` and
 `setup_demand_minutes` and `scheduled_setup_minutes` fields report setup
 separately. When no changeovers are present every setup field is zero and is
 omitted from JSON, so output is byte-identical to ADR-001.
+
+All load accounting is in exact integer seconds. Setup demand sums the raw
+`setup_seconds` of every transition on a resource before any conversion;
+bottleneck eligibility, shortfall, and both utilization ratios compare exact
+second totals (run seconds + setup seconds versus available seconds). Minute
+fields are display projections that truncate once at the aggregate, never per
+transition or per operation: comparing truncated minutes would let 240 s of
+demand against 255 s of availability (94.1%) compare as `4 >= 4` and falsely
+select a feasible resource as a saturated bottleneck. The one exception is
+`shortfall_minutes`, which rounds up from exact seconds so a sub-minute deficit
+is never reported as zero. Scheduled setup seconds
+likewise sum across all changeover events on a resource before the single
+conversion to `scheduled_setup_minutes`.
 
 ## 4. Line-balancing design options
 
@@ -427,13 +444,22 @@ existing field, command, or test changes meaning.
 ## 6. Invariants
 
 - A setup consumes exactly its `setup_seconds` of available time, split across
-  downtime and shift boundaries like run work; its segments never intersect
-  downtime or occupy a non-shift gap.
+  downtime and shift boundaries like run work; its in-shift segments never
+  intersect downtime or occupy a non-shift gap.
+- A downstream setup that cannot finish inside the resource's calendar receives
+  a labeled tail starting at the resource's final shift end, exactly like a
+  downstream run tail (precedence preserved, no tail segment intersects
+  downtime). `in_shift_setup_seconds` and `spillover_setup_seconds` partition
+  the setup exactly. Only the in-shift part counts toward
+  `scheduled_setup_minutes` and actual utilization; post-shift spillover is
+  reported (`tail`, `spillover_minutes`, `spillover_setup_seconds`), never
+  silently counted as in-shift work. `setup_minutes` and the record's segments
+  report total working setup time including the tail. A drum setup never tails:
+  an incomplete drum setup defers the whole product and every later product
+  (atomic, like an incomplete drum unit).
 - Setup precedes the new product's first run on that resource; a downstream
   setup starts no earlier than the resource cursor and the preceding operation's
   finish (precedence preserved).
-- An incomplete drum setup defers the whole product and every later product;
-  partial setup is never released (atomic, like an incomplete drum unit).
 - `scheduled_minutes + scheduled_setup_minutes <= available_minutes` when
   shortfall is zero; the hand-traced fixture reconciles setup + run + downtime +
   shift gap to the full shift span exactly.
@@ -454,8 +480,9 @@ Validation lives at the boundary (ADR-001 discipline). New typed codes:
   self-predecessor). Detected by Kahn's algorithm; the message lists the
   involved operation ids in sorted order.
 - `InfeasibleBalance`: an operation's SMV exceeds the takt (no station can
-  complete it within one cycle), or a given `station_count` is smaller than the
-  assignment requires.
+  complete it within one cycle), or the RPW heuristic assignment needs more
+  stations than the given `station_count` (a heuristic requirement, not a
+  proven mathematical lower bound).
 
 Reused codes: `InvalidInput` (negative or non-finite setup/SMV/shift minutes,
 unknown product reference in strict mode, unknown predecessor, duplicate

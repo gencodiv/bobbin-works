@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
 
-use crate::capacity::{available_intervals, capacity};
+use crate::capacity::{available_intervals, capacity, ceil_minutes, setup_demand_seconds};
 use crate::error::{BobbinError, ErrorCode};
-use crate::interval::{total_minutes, Interval};
+use crate::interval::{total_minutes, total_seconds, Interval};
 use crate::model::Resolved;
 
 /// Buffer-management priority colors (Theory of Constraints).
@@ -86,6 +86,14 @@ fn is_zero(v: &i64) -> bool {
 /// Like a run operation, a setup may split into several segments across
 /// downtime or a shift boundary. Setup minutes are reported separately from
 /// run minutes and from downtime.
+///
+/// A downstream setup that cannot finish inside the resource's calendar
+/// receives a labeled tail past the final shift end, exactly like a downstream
+/// run tail. The exact seconds split into `in_shift_setup_seconds` (placed
+/// inside available intervals) and `spillover_setup_seconds` (the tail). Only
+/// the in-shift part counts toward `scheduled_setup_minutes` and actual
+/// utilization; the spillover is reported, never silently counted as in-shift
+/// work.
 #[derive(Debug, Clone, Serialize)]
 pub struct SetupRecord {
     pub from_product: String,
@@ -93,8 +101,15 @@ pub struct SetupRecord {
     pub segments: Vec<Interval>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
-    /// Working setup minutes (aggregate truncation, like other counters).
+    /// Total working setup minutes, in-shift plus tail (aggregate truncation,
+    /// like other counters).
     pub setup_minutes: i64,
+    /// Exact setup seconds placed inside the resource's available intervals.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub in_shift_setup_seconds: i64,
+    /// Exact setup seconds in the tail past the resource's final shift end.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spillover_setup_seconds: i64,
     /// True when the setup finishes past the resource's nominal shift end
     /// (downstream tail absorbed by slack capacity).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -277,16 +292,26 @@ fn drum_resource(resolved: &Resolved, bottleneck: &Option<String>) -> String {
 /// Run the full schedule.
 pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     let rows = capacity(resolved)?;
+    let available = available_intervals(resolved);
+    let setup_demand_secs = setup_demand_seconds(resolved)?;
     let bottleneck = rows
         .iter()
         .find(|r| r.is_bottleneck)
         .map(|r| r.resource.clone());
+    // Shortfall derives from exact second totals, like bottleneck selection;
+    // the reported minutes round up so a sub-minute deficit is never zero.
     let shortfall_minutes = bottleneck
         .as_ref()
         .map(|b| {
             rows.iter()
                 .find(|r| &r.resource == b)
-                .map(|r| r.demand_minutes + r.setup_demand_minutes - r.available_minutes)
+                .map(|r| {
+                    let avail_secs =
+                        total_seconds(available.get(b).map(|v| v.as_slice()).unwrap_or(&[]));
+                    let load_secs = i128::from(r.demand_minutes) * 60
+                        + i128::from(*setup_demand_secs.get(b).unwrap_or(&0));
+                    ceil_minutes(load_secs - i128::from(avail_secs))
+                })
                 .unwrap_or(0)
         })
         .unwrap_or(0);
@@ -306,7 +331,6 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         }
     }
 
-    let available = available_intervals(resolved);
     let drum_available = available.get(&drum).cloned().unwrap_or_default();
 
     let horizon_start = drum_available.first().map(|i| i.start).unwrap_or_else(|| {
@@ -357,6 +381,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                 }
                 let start = res.segments[0].start;
                 let end = res.segments.last().unwrap().end;
+                let in_shift_setup_seconds = total_seconds(&res.segments);
                 drum_setups.push(SetupRecord {
                     from_product: prev.clone(),
                     to_product: product.clone(),
@@ -364,6 +389,8 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                     segments: res.segments,
                     start,
                     end,
+                    in_shift_setup_seconds,
+                    spillover_setup_seconds: 0,
                     tail: false,
                     spillover_minutes: 0,
                 });
@@ -446,11 +473,17 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                     if setup_secs > 0 {
                         let mut sres = consume_seconds(avail, start, setup_secs);
                         let setup_tail = sres.remaining_seconds > 0;
+                        // Seconds placed inside the calendar, captured before
+                        // the tail is appended: only this part is in-shift
+                        // work for utilization accounting.
+                        let in_shift_setup_seconds = total_seconds(&sres.segments);
                         let setup_spillover = if setup_tail {
                             place_tail(&mut sres, shift_end, &step.resource)?
                         } else {
                             0
                         };
+                        let spillover_setup_seconds =
+                            total_seconds(&sres.segments) - in_shift_setup_seconds;
                         let setup_start =
                             sres.segments.first().map(|s| s.start).unwrap_or(sres.next);
                         let setup_end = sres.next;
@@ -464,6 +497,8 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                                 segments: sres.segments,
                                 start: setup_start,
                                 end: setup_end,
+                                in_shift_setup_seconds,
+                                spillover_setup_seconds,
                                 tail: setup_tail,
                                 spillover_minutes: setup_spillover,
                             });
@@ -503,6 +538,13 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     }
 
     // --- Scheduled minutes and actual utilization ---
+    //
+    // Accounting sums raw seconds per resource across all operations and
+    // changeovers, then converts to minutes once at the aggregate (matching
+    // capacity.rs). Run time counts all working segments, including labeled
+    // downstream tails (ADR-001). Setup counts only the seconds placed inside
+    // the calendar: post-shift setup spillover is reported separately and
+    // never inflates in-shift utilization.
     let mut scheduled_by_resource: BTreeMap<String, i64> = BTreeMap::new();
     let mut scheduled_setup_by_resource: BTreeMap<String, i64> = BTreeMap::new();
     for r in &resolved.resources {
@@ -510,29 +552,34 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         scheduled_setup_by_resource.insert(r.clone(), 0);
     }
     for op in &drum_ops {
-        *scheduled_by_resource.get_mut(&drum).unwrap() += total_minutes(&op.segments);
+        *scheduled_by_resource.get_mut(&drum).unwrap() += total_seconds(&op.segments);
     }
     for s in &drum_setups {
-        *scheduled_setup_by_resource.get_mut(&drum).unwrap() += total_minutes(&s.segments);
+        *scheduled_setup_by_resource.get_mut(&drum).unwrap() += s.in_shift_setup_seconds;
     }
     for (r, ops) in &downstream {
-        let sum: i64 = ops.iter().map(|o| total_minutes(&o.segments)).sum();
+        let sum: i64 = ops.iter().map(|o| total_seconds(&o.segments)).sum();
         *scheduled_by_resource.get_mut(r).unwrap() += sum;
     }
     for (r, setups) in &downstream_setups {
-        let sum: i64 = setups.iter().map(|s| total_minutes(&s.segments)).sum();
+        let sum: i64 = setups.iter().map(|s| s.in_shift_setup_seconds).sum();
         *scheduled_setup_by_resource.get_mut(r).unwrap() += sum;
     }
 
     let mut rows = rows;
     for row in rows.iter_mut() {
-        row.scheduled_minutes = *scheduled_by_resource.get(&row.resource).unwrap_or(&0);
-        row.scheduled_setup_minutes = *scheduled_setup_by_resource.get(&row.resource).unwrap_or(&0);
-        row.actual_utilization = if row.available_minutes > 0 {
-            Some(
-                (row.scheduled_minutes + row.scheduled_setup_minutes) as f64
-                    / row.available_minutes as f64,
-            )
+        let scheduled_secs = *scheduled_by_resource.get(&row.resource).unwrap_or(&0);
+        let scheduled_setup_secs = *scheduled_setup_by_resource.get(&row.resource).unwrap_or(&0);
+        row.scheduled_minutes = scheduled_secs / 60;
+        row.scheduled_setup_minutes = scheduled_setup_secs / 60;
+        let avail_secs = total_seconds(
+            available
+                .get(&row.resource)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]),
+        );
+        row.actual_utilization = if avail_secs > 0 {
+            Some((scheduled_secs + scheduled_setup_secs) as f64 / avail_secs as f64)
         } else {
             None
         };

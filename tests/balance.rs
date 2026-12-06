@@ -104,6 +104,13 @@ fn station_count_limit_is_infeasible_when_too_small() {
     let err = balance(&input).unwrap_err();
     assert_eq!(err.code, ErrorCode::InfeasibleBalance);
     assert!(err.message.contains("station_count 3"), "{}", err.message);
+    // The message reports the heuristic's need, not a proven mathematical
+    // lower bound.
+    assert!(
+        err.message.contains("RPW heuristic assignment needs"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]

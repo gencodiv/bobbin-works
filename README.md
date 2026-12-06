@@ -226,7 +226,12 @@ resource needs no setup. Setup is real demand, so it counts toward the bottlenec
 load and both utilization ratios, but it is reported **separately** from run
 minutes (`setup_demand_minutes`, `scheduled_setup_minutes`, and a `setups`
 timeline) and from downtime. An incomplete drum setup defers the whole product
-and every later product. See [`docs/architecture.md`](docs/architecture.md)
+and every later product. A downstream setup that cannot finish inside the
+resource's calendar receives a labeled tail past the final shift end, like a
+downstream run tail: `in_shift_setup_seconds` and `spillover_setup_seconds`
+partition it exactly, and only the in-shift part counts toward
+`scheduled_setup_minutes` and actual utilization. See
+[`docs/architecture.md`](docs/architecture.md)
 ADR-002 for the design and a minute-by-minute worked example
 (`examples/changeover.json`).
 
@@ -255,6 +260,10 @@ separate input schema from `schedule`.
 
 - Give **either** `target_daily_output` (takt = `available_shift_minutes /
   target`) **or** an explicit `takt_time_minutes`, not both.
+  `target_daily_output` with `available_shift_minutes` models a **single shift
+  per day**: the target is the number of units demanded within that one shift.
+  For a multi-shift day, pass the total available minutes of all shifts as
+  `available_shift_minutes`, or set `takt_time_minutes` explicitly.
 - `station_count` (optional) is an upper bound; if the assignment needs more, the
   balance is rejected as `InfeasibleBalance`.
 - Each operation needs a unique `id`, a positive finite `smv_minutes`, a
@@ -302,6 +311,10 @@ considered.
 - **Load (demand)** per resource = the sum of `quantity × minutes` for every
   route step that visits the resource.
 - **Demand utilization** = load / available time (the planning ratio).
+  Bottleneck eligibility, shortfall, and utilization are computed in exact
+  integer seconds; the reported minute fields truncate once at the aggregate
+  (shortfall rounds up, so a sub-minute deficit is never reported as zero).
+  A resource at 94.1% utilization is never mistaken for a saturated one.
 - **Actual utilization** = scheduled work / available time (after the rope
   releases only what fits). This is the difference between *demand placed on a
   resource* and *work the resource actually performs*.
@@ -329,7 +342,11 @@ considered.
   downtime: `setup_demand_minutes` and `scheduled_setup_minutes` in the capacity
   table, and a `setups` timeline per resource. Both utilization ratios include
   setup (it is real demand); `demand_minutes` and `scheduled_minutes` stay
-  run-only. When no changeovers are present these fields are zero and omitted
+  run-only. Setup seconds sum exactly across all changeovers on a resource
+  before converting to minutes once at the aggregate, and
+  `scheduled_setup_minutes` counts only setup placed inside the calendar —
+  post-shift setup spillover is reported separately, never as in-shift work.
+  When no changeovers are present these fields are zero and omitted
   from JSON, so output is byte-identical to a schedule without the feature.
 
 ## Time-zone and DST semantics

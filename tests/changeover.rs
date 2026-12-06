@@ -483,6 +483,9 @@ fn unknown_product_strict_rejected() {
         "{}",
         err.message
     );
+    // An unknown product is not a resource: the error must not carry it as
+    // resource metadata.
+    assert_eq!(err.resource, None);
 }
 
 #[test]
@@ -511,4 +514,167 @@ fn duplicate_changeover_rejected() {
         "{}",
         err.message
     );
+}
+
+#[test]
+fn setup_seconds_sum_before_minute_conversion() {
+    // Two 0.5-minute (30 s) changeovers per resource. Each setup record
+    // truncates to 0 whole minutes, but the resource aggregate is 60 s = 1
+    // minute. Summing per-record truncated minutes loses the setup entirely
+    // and makes actual utilization disagree with demand utilization even
+    // though all work is scheduled. Seconds must sum first, then convert once.
+    let json = r#"{
+      "site": { "name": "X", "zone": "UTC" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Mill", "Drill"] } ],
+      "resources": ["Mill", "Drill"],
+      "products": [
+        { "name": "A", "route": [ { "resource": "Mill", "minutes": 1 }, { "resource": "Drill", "minutes": 1 } ] },
+        { "name": "B", "route": [ { "resource": "Mill", "minutes": 1 }, { "resource": "Drill", "minutes": 1 } ] },
+        { "name": "C", "route": [ { "resource": "Mill", "minutes": 1 }, { "resource": "Drill", "minutes": 1 } ] }
+      ],
+      "orders": [ { "product": "A", "quantity": 1 }, { "product": "B", "quantity": 1 }, { "product": "C", "quantity": 1 } ],
+      "sequence": ["A", "B", "C"],
+      "changeovers": { "entries": [
+        { "from_product": "A", "to_product": "B", "setup_minutes": 0.5 },
+        { "from_product": "B", "to_product": "C", "setup_minutes": 0.5 }
+      ] }
+    }"#;
+    let out = schedule(&resolve_json(json).unwrap()).unwrap();
+    assert!(out.deferred.is_empty());
+
+    for resource in ["Mill", "Drill"] {
+        let cap = out
+            .capacity
+            .iter()
+            .find(|r| r.resource == resource)
+            .unwrap();
+        // 3 min run + 60 s setup = 4 min demand against 480 min available.
+        assert_eq!(cap.setup_demand_minutes, 1, "{resource}");
+        assert_eq!(cap.scheduled_setup_minutes, 1, "{resource}");
+        assert_eq!(
+            cap.setup_demand_minutes, cap.scheduled_setup_minutes,
+            "{resource}: all setup scheduled, counters must agree"
+        );
+        assert_eq!(cap.scheduled_minutes, 3, "{resource}");
+        assert_eq!(cap.demand_utilization, Some(240.0 / 28800.0), "{resource}");
+        assert_eq!(
+            cap.demand_utilization, cap.actual_utilization,
+            "{resource}: all work scheduled, ratios must agree"
+        );
+    }
+
+    // Each individual 30 s setup still truncates to 0 in its own record;
+    // only the resource aggregate converts the summed seconds.
+    for s in &out.drum.setups {
+        assert_eq!(s.setup_minutes, 0);
+        assert_eq!(segment_seconds(&s.segments), 30);
+        assert_eq!(s.in_shift_setup_seconds, 30);
+        assert_eq!(s.spillover_setup_seconds, 0);
+    }
+    let drill = out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Drill")
+        .unwrap();
+    for s in &drill.setups {
+        assert_eq!(s.setup_minutes, 0);
+        assert_eq!(segment_seconds(&s.segments), 30);
+    }
+}
+
+#[test]
+fn downstream_setup_spillover_is_flagged_and_excluded_from_utilization() {
+    // Mill 00:00-00:10, Drill 00:00-00:09. A needs Mill 2 + Drill 1, B needs
+    // Mill 3 + Drill 1; the A->B changeover is 3 minutes on every resource
+    // that switches. Mill finishes B at 00:08, so precedence pushes the Drill
+    // setup to 00:08: only 60 s fit before the 00:09 shift end and 120 s spill
+    // into a labeled tail. The spillover must be flagged cleanly and must
+    // never count as in-shift utilization.
+    let json = r#"{
+      "site": { "name": "X", "zone": "UTC" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [
+        { "name": "MILL", "start": "00:00", "end": "00:10", "resources": ["Mill"] },
+        { "name": "DRILL", "start": "00:00", "end": "00:09", "resources": ["Drill"] }
+      ],
+      "resources": ["Mill", "Drill"],
+      "products": [
+        { "name": "A", "route": [ { "resource": "Mill", "minutes": 2 }, { "resource": "Drill", "minutes": 1 } ] },
+        { "name": "B", "route": [ { "resource": "Mill", "minutes": 3 }, { "resource": "Drill", "minutes": 1 } ] }
+      ],
+      "orders": [ { "product": "A", "quantity": 1 }, { "product": "B", "quantity": 1 } ],
+      "sequence": ["A", "B"],
+      "changeovers": { "entries": [
+        { "from_product": "A", "to_product": "B", "setup_minutes": 3 }
+      ] }
+    }"#;
+    let out = schedule(&resolve_json(json).unwrap()).unwrap();
+    // Mill load is 5 min run + 3 min setup = 8 < 10; Drill load is 2 min run
+    // + 3 min setup = 5 < 9 available: neither is a bottleneck; the spillover
+    // is a precedence effect, not a capacity one.
+    assert_eq!(out.bottleneck, None);
+
+    let drill = out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Drill")
+        .unwrap();
+    assert_eq!(drill.setups.len(), 1);
+    let s = &drill.setups[0];
+    assert!(s.tail, "setup past shift end must be flagged");
+    assert_eq!(s.spillover_minutes, 2);
+    assert_eq!(s.in_shift_setup_seconds, 60);
+    assert_eq!(s.spillover_setup_seconds, 120);
+    assert_eq!(
+        s.in_shift_setup_seconds + s.spillover_setup_seconds,
+        180,
+        "the partition must sum to the exact setup demand"
+    );
+    // Total working setup time (in-shift + tail) stays 3 minutes.
+    assert_eq!(s.setup_minutes, 3);
+    assert_eq!(s.segments.len(), 2);
+    assert_eq!(s.segments[0].start, at(0, 8, 0));
+    assert_eq!(s.segments[0].end, at(0, 9, 0));
+    // The tail starts at the resource's final shift end, never inside the
+    // calendar or before it.
+    assert_eq!(s.segments[1].start, at(0, 9, 0));
+    assert_eq!(s.segments[1].end, at(0, 11, 0));
+    assert_eq!(s.start, at(0, 8, 0));
+    assert_eq!(s.end, at(0, 11, 0));
+
+    // Accounting: only the 60 in-shift setup seconds count. Drill run is
+    // 60 s in-shift (A) + 60 s labeled run tail (B) = 120 working seconds.
+    let cap = out.capacity.iter().find(|r| r.resource == "Drill").unwrap();
+    assert_eq!(cap.setup_demand_minutes, 3);
+    assert_eq!(
+        cap.scheduled_setup_minutes, 1,
+        "spillover is not in-shift work"
+    );
+    assert_eq!(cap.scheduled_minutes, 2);
+    assert_eq!(cap.available_minutes, 9);
+    // Actual utilization = (120 run + 60 in-shift setup) / 540 available.
+    // Counting the 120 spillover setup seconds would inflate it to 300/540.
+    assert_eq!(cap.actual_utilization, Some(180.0 / 540.0));
+    assert_eq!(cap.demand_utilization, Some(300.0 / 540.0));
+    assert!(cap.actual_utilization < cap.demand_utilization);
+
+    // The JSON report carries the same exclusion.
+    let v: serde_json::Value = serde_json::from_str(&bobbin_works::report::json(&out)).unwrap();
+    let drill_json = v["capacity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"] == "Drill")
+        .unwrap();
+    assert_eq!(drill_json["scheduled_setup_minutes"], 1);
+    let setup_json = &v["downstream"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["resource"] == "Drill")
+        .unwrap()["setups"][0];
+    assert_eq!(setup_json["tail"], true);
+    assert_eq!(setup_json["in_shift_setup_seconds"], 60);
+    assert_eq!(setup_json["spillover_setup_seconds"], 120);
 }

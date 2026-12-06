@@ -623,8 +623,7 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
                     return Err(BobbinError::new(
                         ErrorCode::InvalidInput,
                         format!("changeover references unknown product '{}'", unknown),
-                    )
-                    .resource(unknown));
+                    ));
                 }
                 continue;
             }
