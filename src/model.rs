@@ -90,6 +90,41 @@ pub struct Order {
     pub quantity: u64,
 }
 
+/// One sequence-dependent changeover definition: switching a resource from
+/// `from_product` to `to_product` consumes `setup_minutes` of setup time
+/// before the new product's run starts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeoverEntry {
+    /// Product (style) the resource switches from. `from_style` is an alias.
+    #[serde(alias = "from_style")]
+    pub from_product: String,
+    /// Product (style) the resource switches to. `to_style` is an alias.
+    #[serde(alias = "to_style")]
+    pub to_product: String,
+    /// Setup time in minutes. Fractional minutes are quantized to whole
+    /// seconds at the boundary; the value must be finite and non-negative.
+    pub setup_minutes: f64,
+}
+
+/// The optional sequence-dependent changeover matrix. Absent from an input,
+/// no setup is ever consumed and the schedule behaves exactly as before.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeoverInput {
+    #[serde(default)]
+    pub entries: Vec<ChangeoverEntry>,
+    /// Setup minutes for transitions without an explicit entry. When absent,
+    /// unlisted transitions consume no setup.
+    #[serde(default)]
+    pub default_changeover_minutes: Option<f64>,
+    /// When true (the default), entries referencing unknown products are
+    /// rejected; when false, they are ignored so a shared matrix can cover
+    /// more products than one input orders.
+    #[serde(default = "default_true")]
+    pub strict: bool,
+}
+
 /// The full schedule input, in JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +149,9 @@ pub struct ScheduleInput {
     /// horizon. When false, deferred work has no eligible future shift.
     #[serde(default = "default_true")]
     pub recurring: bool,
+    /// Optional sequence-dependent changeover (setup) matrix.
+    #[serde(default)]
+    pub changeovers: Option<ChangeoverInput>,
 }
 
 fn default_true() -> bool {
@@ -127,6 +165,27 @@ pub struct ResolvedDowntime {
     pub interval: Interval,
     pub reason: String,
     pub category: DowntimeCategory,
+}
+
+/// The trusted changeover lookup produced by [`resolve`]: exact setup seconds
+/// per product transition, with an optional default for unlisted transitions.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedChangeovers {
+    entries: BTreeMap<(String, String), i64>,
+    default_seconds: Option<i64>,
+}
+
+impl ResolvedChangeovers {
+    /// Setup seconds consumed when a resource switches from `from` to `to`.
+    /// An explicit entry wins over the default; an unlisted transition with
+    /// no default consumes nothing.
+    pub fn setup_seconds(&self, from: &str, to: &str) -> i64 {
+        self.entries
+            .get(&(from.to_owned(), to.to_owned()))
+            .copied()
+            .or(self.default_seconds)
+            .unwrap_or(0)
+    }
 }
 
 /// The trusted internal model produced by [`resolve`].
@@ -146,6 +205,8 @@ pub struct Resolved {
     pub sequence: Vec<String>,
     pub time_buffer_minutes: Option<i64>,
     pub recurring: bool,
+    /// Sequence-dependent setup times per product transition.
+    pub changeovers: ResolvedChangeovers,
     /// Last materialized production date (for the next-production-date of deferred work).
     pub last_production_date: NaiveDate,
 }
@@ -171,6 +232,32 @@ fn parse_local_datetime(s: &str) -> Result<NaiveDateTime, BobbinError> {
             ),
         )
     })
+}
+
+/// Validate a changeover duration and quantize it to whole seconds. Setup
+/// times accept fractional minutes; the second is the model's resolution, so
+/// the boundary rounds to the nearest second deterministically.
+fn changeover_seconds(minutes: f64, context: &str) -> Result<i64, BobbinError> {
+    if !minutes.is_finite() {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            format!("{} must be a finite number of minutes", context),
+        ));
+    }
+    if minutes < 0.0 {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            format!("{} must be non-negative, got {}", context, minutes),
+        ));
+    }
+    let seconds = (minutes * 60.0).round();
+    if !seconds.is_finite() || seconds > i64::MAX as f64 {
+        return Err(BobbinError::new(
+            ErrorCode::ArithmeticOverflow,
+            format!("{} exceeds the supported duration range", context),
+        ));
+    }
+    Ok(seconds as i64)
 }
 
 /// Resolve raw input into the trusted model, validating at the boundary.
@@ -516,6 +603,48 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
         .max()
         .expect("non-empty checked above");
 
+    // Changeovers.
+    let mut changeover_entries: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut default_changeover_seconds: Option<i64> = None;
+    if let Some(co) = &input.changeovers {
+        if let Some(d) = co.default_changeover_minutes {
+            default_changeover_seconds = Some(changeover_seconds(d, "default_changeover_minutes")?);
+        }
+        for e in &co.entries {
+            let from_known = products.contains_key(&e.from_product);
+            let to_known = products.contains_key(&e.to_product);
+            if !from_known || !to_known {
+                if co.strict {
+                    let unknown = if !from_known {
+                        &e.from_product
+                    } else {
+                        &e.to_product
+                    };
+                    return Err(BobbinError::new(
+                        ErrorCode::InvalidInput,
+                        format!("changeover references unknown product '{}'", unknown),
+                    ));
+                }
+                continue;
+            }
+            let context = format!(
+                "changeover '{}' -> '{}' setup_minutes",
+                e.from_product, e.to_product
+            );
+            let seconds = changeover_seconds(e.setup_minutes, &context)?;
+            let key = (e.from_product.clone(), e.to_product.clone());
+            if changeover_entries.insert(key, seconds).is_some() {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "duplicate changeover '{}' -> '{}'",
+                        e.from_product, e.to_product
+                    ),
+                ));
+            }
+        }
+    }
+
     Ok(Resolved {
         site_name: input.site.name.clone(),
         zone_name: input.site.zone.clone(),
@@ -529,6 +658,10 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
         sequence,
         time_buffer_minutes: input.time_buffer_minutes,
         recurring: input.recurring,
+        changeovers: ResolvedChangeovers {
+            entries: changeover_entries,
+            default_seconds: default_changeover_seconds,
+        },
         last_production_date,
     })
 }

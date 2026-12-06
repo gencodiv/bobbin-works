@@ -100,6 +100,18 @@ pub fn difference(base: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
     out
 }
 
+/// Total seconds covered by a disjoint set of intervals, exact to the second.
+///
+/// This is the accounting unit for capacity, bottleneck selection, and
+/// utilization; minute counters are derived from it by truncating once at the
+/// aggregate, never per interval.
+pub fn total_seconds(intervals: &[Interval]) -> i64 {
+    intervals
+        .iter()
+        .map(|i| (i.end - i.start).num_seconds())
+        .sum()
+}
+
 /// Total minutes covered by a disjoint set of intervals.
 ///
 /// Durations derive from the exact instants. The aggregate truncates to whole
@@ -107,11 +119,7 @@ pub fn difference(base: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
 /// boundaries instead of each interval truncating independently (a 30-minute
 /// downtime offset by 30 seconds then removes exactly 30 minutes, not 29).
 pub fn total_minutes(intervals: &[Interval]) -> i64 {
-    let secs: i64 = intervals
-        .iter()
-        .map(|i| (i.end - i.start).num_seconds())
-        .sum();
-    secs / 60
+    total_seconds(intervals) / 60
 }
 
 #[cfg(test)]

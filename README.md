@@ -118,6 +118,7 @@ bobbin-works materialize --zone Europe/Berlin --date 2026-03-28 --start 22:00 --
 bobbin-works schedule    -i FILE [-f human|json]   Full schedule and report
 bobbin-works capacity    -i FILE [-f human|json]   Capacity and bottleneck only
 bobbin-works validate    -i FILE                   Validate; exit 0 when valid
+bobbin-works balance     -i FILE [-f human|json]   Balance a sewing line (RPW)
 bobbin-works materialize --zone Z --date D --start S --end E   Materialize one shift
 ```
 
@@ -187,6 +188,122 @@ error code rather than silently corrected:
   with `ArithmeticOverflow` instead of wrapping. Buffer thresholds also use
   wide integer arithmetic.
 
+### Sequence-dependent changeovers (optional)
+
+Add a `changeovers` object to consume setup time when a resource switches from
+one product (style) to another. It is strictly optional: an input without it
+behaves exactly as before, byte for byte.
+
+```json
+"changeovers": {
+  "default_changeover_minutes": 10,
+  "strict": true,
+  "entries": [
+    { "from_product": "A", "to_product": "B", "setup_minutes": 120 }
+  ]
+}
+```
+
+- `entries` is a directional matrix: `from_product` → `to_product` →
+  `setup_minutes`. `from_style` / `to_style` are accepted aliases (the model's
+  product is the garment style). A listed direction only fires for that
+  direction; `A → B` does not imply `B → A`.
+- `default_changeover_minutes` (optional) applies to transitions without an
+  explicit entry. Without it, unlisted transitions consume no setup. An explicit
+  entry of `0` overrides the default.
+- `strict` (default `true`) rejects entries referencing unknown products;
+  `false` ignores them so a shared matrix can cover more products than one input
+  orders.
+- `setup_minutes` accepts fractional minutes, quantized to whole seconds at the
+  boundary. Negative, non-finite, duplicate-pair, and overflowing values are
+  rejected with a machine-readable code.
+
+Setup is consumed through the same interval engine as run work: it occupies the
+resource's available time (shift union minus downtime), pauses across downtime
+and shift boundaries, and resumes in later segments. It applies on the drum and
+on every downstream resource that switches products; the first product on a
+resource needs no setup. Setup is real demand, so it counts toward the bottleneck
+load and both utilization ratios, but it is reported **separately** from run
+minutes (`setup_demand_minutes`, `scheduled_setup_minutes`, and a `setups`
+timeline) and from downtime. An incomplete drum setup defers the whole product
+and every later product. A downstream setup that cannot finish inside the
+resource's calendar receives a labeled tail past the final shift end, like a
+downstream run tail: `in_shift_setup_seconds` and `spillover_setup_seconds`
+partition it exactly, and only the in-shift part counts toward
+`scheduled_setup_minutes` and actual utilization. See
+[`docs/architecture.md`](docs/architecture.md)
+ADR-002 for the design and a minute-by-minute worked example
+(`examples/changeover.json`).
+
+## Line balancing (`balance`)
+
+`bobbin-works balance` assigns a style's operations to sewing stations with the
+deterministic Ranked Positional Weight heuristic (Helgeson & Birnie, 1961),
+respecting precedence, machine compatibility, and an exact takt time. It is a
+separate input schema from `schedule`.
+
+```json
+{
+  "style": "Dress-101",
+  "available_shift_minutes": 480,
+  "target_daily_output": 400,
+  "operations": [
+    { "id": "a", "name": "Join shoulders",   "smv_minutes": 0.6, "machine_type": "overlock",      "predecessors": [] },
+    { "id": "b", "name": "Attach collar",    "smv_minutes": 1.0, "machine_type": "single-needle", "predecessors": ["a"] },
+    { "id": "c", "name": "Set sleeves",      "smv_minutes": 0.8, "machine_type": "overlock",      "predecessors": ["a"] },
+    { "id": "d", "name": "Close side seams", "smv_minutes": 1.2, "machine_type": "overlock",      "predecessors": ["b", "c"] },
+    { "id": "e", "name": "Hem bottom",       "smv_minutes": 0.6, "machine_type": "single-needle", "predecessors": ["d"] },
+    { "id": "f", "name": "Final inspection", "smv_minutes": 0.4, "machine_type": "manual",        "predecessors": ["e"] }
+  ]
+}
+```
+
+- Give **either** `target_daily_output` (takt = `available_shift_minutes /
+  target`) **or** an explicit `takt_time_minutes`, not both.
+  `target_daily_output` with `available_shift_minutes` models a **single shift
+  per day**: the target is the number of units demanded within that one shift.
+  For a multi-shift day, pass the total available minutes of all shifts as
+  `available_shift_minutes`, or set `takt_time_minutes` explicitly.
+- `station_count` (optional) is an upper bound; if the assignment needs more, the
+  balance is rejected as `InfeasibleBalance`.
+- Each operation needs a unique `id`, a positive finite `smv_minutes`, a
+  `machine_type`, and known `predecessors`. A cyclic precedence graph is rejected
+  as `CyclicPrecedence`; an operation whose SMV exceeds the takt is rejected as
+  `InfeasibleBalance`.
+- A station is one machine: all its operations share a `machine_type`, and
+  station index never decreases along a precedence edge.
+
+Run the canonical example (`examples/balance.json`):
+
+```bash
+bobbin-works balance --input examples/balance.json
+```
+
+The expected result, derived independently of the implementation (takt
+480/400 = 1.2 min, total SMV 4.6 min, theoretical minimum `ceil(4.6/1.2)` = 4
+stations):
+
+| Station | Machine | Ops | Cycle (min) | Idle (min) |
+| --- | --- | --- | --- | --- |
+| S1 | overlock | a | 0.6 | 0.6 |
+| S2 | single-needle | b | 1.0 | 0.2 |
+| S3 | overlock | c | 0.8 | 0.4 |
+| S4 | overlock | d | 1.2 | 0.0 |
+| S5 | single-needle | e | 0.6 | 0.6 |
+| S6 | manual | f | 0.4 | 0.8 |
+
+- **Bottleneck station**: `S4` (cycle 1.2 min).
+- **Line balance efficiency**: `4.6 / (6 × 1.2)` = **63.9 %**; **balance delay**
+  36.1 %.
+- **Theoretical max throughput**: `480 / 1.2` = **400 units per shift**.
+- Actual stations (6) exceed the theoretical minimum (4) because precedence and
+  machine compatibility fragment the line; both numbers are reported.
+
+All arithmetic is exact: SMV quantizes to whole seconds and every takt comparison
+uses integer cross-multiplication, never floating-point rounding. RPW is a
+heuristic, not an optimal SALBP-1 solver; see ADR-002 for the alternatives
+considered.
+
 ## Output guarantees
 
 - **Available time** per resource = the union of its shift intervals minus its
@@ -194,6 +311,10 @@ error code rather than silently corrected:
 - **Load (demand)** per resource = the sum of `quantity × minutes` for every
   route step that visits the resource.
 - **Demand utilization** = load / available time (the planning ratio).
+  Bottleneck eligibility, shortfall, and utilization are computed in exact
+  integer seconds; the reported minute fields truncate once at the aggregate
+  (shortfall rounds up, so a sub-minute deficit is never reported as zero).
+  A resource at 94.1% utilization is never mistaken for a saturated one.
 - **Actual utilization** = scheduled work / available time (after the rope
   releases only what fits). This is the difference between *demand placed on a
   resource* and *work the resource actually performs*.
@@ -217,6 +338,16 @@ error code rather than silently corrected:
   to whole minutes.
 - Intervals are half-open `[start, end)`. Adjacent intervals neither overlap nor
   leave a zero-width gap.
+- **Setup (changeover) time** is reported separately from run minutes and from
+  downtime: `setup_demand_minutes` and `scheduled_setup_minutes` in the capacity
+  table, and a `setups` timeline per resource. Both utilization ratios include
+  setup (it is real demand); `demand_minutes` and `scheduled_minutes` stay
+  run-only. Setup seconds sum exactly across all changeovers on a resource
+  before converting to minutes once at the aggregate, and
+  `scheduled_setup_minutes` counts only setup placed inside the calendar —
+  post-shift setup spillover is reported separately, never as in-shift work.
+  When no changeovers are present these fields are zero and omitted
+  from JSON, so output is byte-identical to a schedule without the feature.
 
 ## Time-zone and DST semantics
 
@@ -238,9 +369,10 @@ A resource is a bottleneck when its capacity is equal to or less than the demand
 placed on it (Goldratt & Cox, *The Goal*). Over one planning horizon, the
 bottleneck is the resource with the highest demand utilization whose load meets
 or exceeds available time; ties break on the larger queued load (excess demand),
-then on name. A resource with positive demand and zero available time has
-infinite utilization and is the bottleneck. Ties are compared with exact integer
-arithmetic (cross-multiplication), never floating-point rounding. The
+then on name. Load is run demand **plus setup (changeover) demand** — setup is
+real demand on the resource. A resource with positive demand and zero available
+time has infinite utilization and is the bottleneck. Ties are compared with exact
+integer arithmetic (cross-multiplication), never floating-point rounding. The
 capacity-constraint resource is the drum, and its available minutes are the
 plant's constrained throughput. When no resource meets the threshold, the plant
 has protective capacity and the constraint is market demand.
@@ -250,13 +382,16 @@ has protective capacity and the constraint is market demand.
 In scope: shift definition and materialized instances; working-time resolution
 including downtime; available/productive time (SEMI E10 state partition);
 bottleneck detection; a deterministic drum schedule and rope release; buffer
-colors; human and JSON reports.
+colors; sequence-dependent changeover (setup) matrices; deterministic
+sewing-line / multi-station balancing (RPW); human and JSON reports.
 
 Out of scope for v1:
 
 - MRP/ERP (no bill-of-material explosion, purchasing, inventory valuation).
 - Machine connectivity (no MQTT/OPC UA/Modbus).
-- Constraint-solver optimization (the v1 scheduler is deterministic).
+- Constraint-solver optimization (the v1 scheduler is deterministic). Line
+  balancing uses the RPW heuristic, not an exact SALBP-1 solver; the theoretical
+  minimum station count is reported alongside the actual count.
 - OEE beyond the availability slice.
 - Rostering/payroll/labor law.
 - Resources with concurrency > 1 (one job at a time is assumed).
@@ -296,7 +431,25 @@ bobbin-works validate --input examples/overlap.json
 # exit 1: OverlappingDowntime
 ```
 
-Run `cargo test --release --locked` for the full acceptance and regression suite.
+Reproduce the changeover and line-balance worked examples (ADR-002 section 8)
+and check them against the tables above:
+
+```bash
+# Setup A->B (120 min) spans the 09:00-09:30 downtime and the 10:00-11:00 shift
+# gap; Mill available 210 = run 90 + setup 120, shortfall 0.
+bobbin-works schedule --input examples/changeover.json
+
+# Dress-101: takt 1.2 min, 6 stations, bottleneck S4, efficiency 63.9%.
+bobbin-works balance --input examples/balance.json
+
+# Failure paths through the same public interface:
+#   a cyclic precedence graph -> exit 1: CyclicPrecedence
+#   an operation SMV above the takt -> exit 1: InfeasibleBalance
+#   a negative changeover -> exit 1: InvalidInput
+```
+
+Run `cargo test --release --locked` for the full acceptance and regression suite
+(including `tests/changeover.rs` and `tests/balance.rs`).
 
 ## Development
 

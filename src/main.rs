@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use bobbin_works::balance::{balance, BalanceInput};
 use bobbin_works::calendar::{materialize, ShiftPattern};
 use bobbin_works::capacity::capacity;
 use bobbin_works::model::{resolve, ScheduleInput};
@@ -11,6 +12,7 @@ use bobbin_works::schedule::schedule;
 use bobbin_works::zone::Fold;
 use chrono::{NaiveDate, NaiveTime};
 use clap::{Parser, Subcommand};
+use serde::de::DeserializeOwned;
 
 #[derive(Parser)]
 #[command(name = "bobbin-works", version, about = "Finite-capacity production scheduling", long_about = None)]
@@ -42,6 +44,15 @@ enum Command {
         #[arg(short, long)]
         input: PathBuf,
     },
+    /// Balance a sewing line / multi-station operation breakdown (RPW).
+    Balance {
+        /// Path to the balance input JSON file.
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Report format: human or json.
+        #[arg(short, long, default_value = "human")]
+        format: String,
+    },
     /// Materialize a single shift in a zone (for DST verification).
     Materialize {
         /// IANA zone name, e.g. Europe/Berlin.
@@ -59,7 +70,7 @@ enum Command {
     },
 }
 
-fn read_input(path: &PathBuf) -> Result<ScheduleInput, String> {
+fn read_json<T: DeserializeOwned>(path: &PathBuf) -> Result<T, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {}", path.display(), e))
@@ -78,7 +89,7 @@ fn run() -> Result<(), String> {
     match cli.command {
         Command::Schedule { input, format } => {
             parse_format(&format)?;
-            let input_model = read_input(&input)?;
+            let input_model = read_json::<ScheduleInput>(&input)?;
             let resolved = resolve(&input_model).map_err(|e| e.to_string())?;
             let output = schedule(&resolved).map_err(|e| e.to_string())?;
             if format == "json" {
@@ -89,7 +100,7 @@ fn run() -> Result<(), String> {
         }
         Command::Capacity { input, format } => {
             parse_format(&format)?;
-            let input_model = read_input(&input)?;
+            let input_model = read_json::<ScheduleInput>(&input)?;
             let resolved = resolve(&input_model).map_err(|e| e.to_string())?;
             let rows = capacity(&resolved).map_err(|e| e.to_string())?;
             if format == "json" {
@@ -108,19 +119,34 @@ fn run() -> Result<(), String> {
                         Some(u) => format!("{:.1}%", u * 100.0),
                         None => "n/a".to_string(),
                     };
+                    let setup = if r.setup_demand_minutes > 0 {
+                        format!("  setup {:>5} min", r.setup_demand_minutes)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{:12} avail {:>5} min  demand {:>5} min  utilization {:>7}{}",
-                        r.resource, r.available_minutes, r.demand_minutes, util, mark
+                        "{:12} avail {:>5} min  demand {:>5} min{}  utilization {:>7}{}",
+                        r.resource, r.available_minutes, r.demand_minutes, setup, util, mark
                     );
                 }
             }
         }
         Command::Validate { input } => {
-            let input_model = read_input(&input)?;
+            let input_model = read_json::<ScheduleInput>(&input)?;
             let resolved = resolve(&input_model).map_err(|e| e.to_string())?;
             // A fully valid input also schedules without error.
             schedule(&resolved).map_err(|e| e.to_string())?;
             println!("valid");
+        }
+        Command::Balance { input, format } => {
+            parse_format(&format)?;
+            let input_model = read_json::<BalanceInput>(&input)?;
+            let output = balance(&input_model).map_err(|e| e.to_string())?;
+            if format == "json" {
+                println!("{}", report::balance_json(&output));
+            } else {
+                println!("{}", report::balance_human(&output));
+            }
         }
         Command::Materialize {
             zone,

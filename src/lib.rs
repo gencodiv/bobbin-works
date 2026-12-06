@@ -9,6 +9,7 @@
 //! sum of demanded operation minutes, and the bottleneck is the resource whose
 //! load meets or exceeds its available time.
 
+pub mod balance;
 pub mod calendar;
 pub mod capacity;
 pub mod error;
@@ -18,6 +19,7 @@ pub mod report;
 pub mod schedule;
 pub mod zone;
 
+pub use balance::{balance, BalanceInput, BalanceOutput};
 pub use error::{BobbinError, ErrorCode};
 pub use model::{resolve, DowntimeCategory, ScheduleInput};
 pub use schedule::{buffer_color, schedule, BufferColor, ScheduleOutput};

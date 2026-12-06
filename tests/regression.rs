@@ -977,3 +977,79 @@ fn enormous_drum_unit_is_deferred_whole() {
         assert_eq!(result.deferred[0].quantity, 1);
     }
 }
+
+#[test]
+fn subminute_utilization_does_not_falsely_select_a_bottleneck() {
+    // Three products through Mill (360 s available) and Drill (255 s available
+    // after a 105 s downtime). Drill demand is 3 x 60 s run + two 30 s
+    // changeovers = 240 s: 94.1% utilization, strictly feasible. Truncated
+    // minute comparison sees 4 >= 4, falsely selects Drill as a saturated
+    // bottleneck, and rejects the schedule with UnsupportedTimeline because
+    // Drill is not the first operation. Exact seconds must keep Drill a
+    // non-bottleneck and the schedule must succeed cleanly.
+    let json = r#"{
+      "site": { "name": "X", "zone": "UTC" },
+      "production_dates": ["2026-01-05"],
+      "shifts": [
+        { "name": "MILL", "start": "00:00", "end": "00:06", "resources": ["Mill"] },
+        { "name": "DRILL", "start": "00:00", "end": "00:06", "resources": ["Drill"] }
+      ],
+      "resources": ["Mill", "Drill"],
+      "reason_codes": [ { "code": "BR", "category": "planned" } ],
+      "downtime": [
+        { "resource": "Drill", "start": "2026-01-05T00:00:00", "end": "2026-01-05T00:01:45", "reason": "BR", "category": "planned" }
+      ],
+      "products": [
+        { "name": "A", "route": [ { "resource": "Mill", "minutes": 1 }, { "resource": "Drill", "minutes": 1 } ] },
+        { "name": "B", "route": [ { "resource": "Mill", "minutes": 1 }, { "resource": "Drill", "minutes": 1 } ] },
+        { "name": "C", "route": [ { "resource": "Mill", "minutes": 1 }, { "resource": "Drill", "minutes": 1 } ] }
+      ],
+      "orders": [ { "product": "A", "quantity": 1 }, { "product": "B", "quantity": 1 }, { "product": "C", "quantity": 1 } ],
+      "sequence": ["A", "B", "C"],
+      "changeovers": { "entries": [
+        { "from_product": "A", "to_product": "B", "setup_minutes": 0.5 },
+        { "from_product": "B", "to_product": "C", "setup_minutes": 0.5 }
+      ] }
+    }"#;
+    let resolved = resolve_json(json).unwrap();
+
+    // Capacity: Drill is at 240/255, not saturated, despite both truncating
+    // to 4 whole minutes.
+    let rows = bobbin_works::capacity::capacity(&resolved).unwrap();
+    let drill = rows.iter().find(|r| r.resource == "Drill").unwrap();
+    assert_eq!(drill.available_minutes, 4); // 255 s truncated for display
+    assert_eq!(drill.demand_minutes, 3);
+    assert_eq!(drill.setup_demand_minutes, 1); // 60 s truncated for display
+    assert!(
+        !drill.is_bottleneck,
+        "94.1% utilization is not a bottleneck"
+    );
+    assert_eq!(drill.demand_utilization, Some(240.0 / 255.0));
+    assert!(rows.iter().all(|r| !r.is_bottleneck));
+
+    // The schedule succeeds: no UnsupportedTimeline, nothing deferred.
+    let out = schedule(&resolved).unwrap();
+    assert_eq!(out.bottleneck, None);
+    assert_eq!(out.shortfall_minutes, 0);
+    assert_eq!(out.drum.resource, "Mill");
+    assert_eq!(out.released.len(), 3);
+    assert!(out.deferred.is_empty());
+    for batch in &out.released {
+        assert_eq!(batch.quantity, 1);
+    }
+
+    // Every Drill activity fits inside its 255 available seconds.
+    let drill_tl = out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Drill")
+        .unwrap();
+    assert_eq!(drill_tl.operations.len(), 3);
+    assert_eq!(drill_tl.setups.len(), 2);
+    for s in &drill_tl.setups {
+        assert!(!s.tail);
+    }
+    let drill_cap = out.capacity.iter().find(|r| r.resource == "Drill").unwrap();
+    assert_eq!(drill_cap.scheduled_setup_minutes, 1);
+    assert_eq!(drill_cap.actual_utilization, Some(240.0 / 255.0));
+}

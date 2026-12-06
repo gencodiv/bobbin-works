@@ -32,6 +32,10 @@ pub enum ErrorCode {
     UnsupportedRoute,
     /// Order or demand arithmetic overflowed the supported range.
     ArithmeticOverflow,
+    /// An operation precedence graph contains a cycle.
+    CyclicPrecedence,
+    /// A line balance cannot meet the takt time or the station count limit.
+    InfeasibleBalance,
 }
 
 impl ErrorCode {
@@ -48,6 +52,8 @@ impl ErrorCode {
             ErrorCode::UnsupportedTimeline => "UnsupportedTimeline",
             ErrorCode::UnsupportedRoute => "UnsupportedRoute",
             ErrorCode::ArithmeticOverflow => "ArithmeticOverflow",
+            ErrorCode::CyclicPrecedence => "CyclicPrecedence",
+            ErrorCode::InfeasibleBalance => "InfeasibleBalance",
         }
     }
 }
