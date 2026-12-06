@@ -139,6 +139,7 @@ fn operation_smv_exceeding_takt_is_infeasible() {
         target_daily_output: Some(400), // takt 1.2 < 2.0
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let err = balance(&input).unwrap_err();
     assert_eq!(err.code, ErrorCode::InfeasibleBalance);
@@ -158,6 +159,7 @@ fn cyclic_precedence_is_a_typed_error() {
         target_daily_output: Some(400),
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let err = balance(&input).unwrap_err();
     assert_eq!(err.code, ErrorCode::CyclicPrecedence);
@@ -173,6 +175,7 @@ fn self_precedence_is_a_cycle() {
         target_daily_output: Some(400),
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let err = balance(&input).unwrap_err();
     assert_eq!(err.code, ErrorCode::CyclicPrecedence);
@@ -187,6 +190,7 @@ fn unknown_predecessor_rejected() {
         target_daily_output: Some(400),
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let err = balance(&input).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
@@ -206,6 +210,7 @@ fn single_operation_line_is_perfectly_balanced() {
         target_daily_output: Some(400),
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let out = balance(&input).unwrap();
     assert_eq!(out.station_count, 1);
@@ -227,6 +232,7 @@ fn bottleneck_tie_breaks_on_lowest_station_number() {
         target_daily_output: Some(800), // takt 0.6
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let out = balance(&input).unwrap();
     assert_eq!(out.station_count, 2);
@@ -244,6 +250,7 @@ fn rank_tie_breaks_on_id_then_packs_deterministically() {
         target_daily_output: Some(480), // takt 1.0
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let out = balance(&input).unwrap();
     assert_eq!(out.station_count, 1);
@@ -265,6 +272,7 @@ fn machine_type_splits_stations() {
         target_daily_output: Some(480), // takt 1.0
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let out = balance(&input).unwrap();
     // PW equal (0.3 each), rank by id: a, b, c. a->S1 overlock; b->S2
@@ -282,6 +290,7 @@ fn invalid_input(operations: Vec<OperationInput>) -> BalanceInput {
         target_daily_output: Some(400),
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     }
 }
 
@@ -365,6 +374,7 @@ fn repeating_takt_is_exact_not_float_rounded() {
         target_daily_output: Some(7),
         takt_time_minutes: None,
         station_count: None,
+        operators: None,
     };
     let out = balance(&input).unwrap();
     assert_eq!(out.station_count, 1);

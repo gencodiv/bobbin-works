@@ -147,6 +147,20 @@ pub struct DeferredBatch {
     pub next_production_date: Option<NaiveDate>,
 }
 
+/// Learning-curve ramp-up cost of one style, aggregated over every resource and
+/// every scheduled unit of its route. `nominal_run_seconds` is the work content
+/// (quantity × route minutes); `effective_run_seconds` is the time actually
+/// consumed once each day's efficiency is applied; `ramp_loss_seconds` is the
+/// difference — the true cost of running the style in short, ramped batches.
+/// Only styles that declare a `learning_curve` appear here.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProductRamp {
+    pub product: String,
+    pub nominal_run_seconds: i64,
+    pub effective_run_seconds: i64,
+    pub ramp_loss_seconds: i64,
+}
+
 /// The complete schedule output.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScheduleOutput {
@@ -163,6 +177,10 @@ pub struct ScheduleOutput {
     pub released: Vec<ReleasedBatch>,
     pub deferred: Vec<DeferredBatch>,
     pub buffer_minutes: i64,
+    /// Learning-curve ramp-up cost per style; empty (and omitted from JSON)
+    /// when no product declares a `learning_curve`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ramp: Vec<ProductRamp>,
 }
 
 /// Result of consuming minutes from a set of available intervals.
@@ -289,6 +307,90 @@ fn drum_resource(resolved: &Resolved, bottleneck: &Option<String>) -> String {
     resolved.products[first].route[0].resource.clone()
 }
 
+/// Per-resource learning-curve day counter. The ramp day is the number of
+/// distinct production dates on which the resource has started a unit of the
+/// current style, beginning at 1; it resets when the resource switches to a
+/// different style. Dates are attributed by shift production date (a night
+/// shift belongs to its start date), so a unit that pauses overnight keeps the
+/// day of the shift it started in.
+#[derive(Debug, Default)]
+struct RampTracker {
+    current_product: Option<String>,
+    day: usize,
+    last_date: Option<NaiveDate>,
+}
+
+impl RampTracker {
+    fn day_for(&mut self, product: &str, date: NaiveDate) -> usize {
+        match self.current_product.as_deref() {
+            Some(p) if p == product => {
+                if self.last_date != Some(date) {
+                    self.day += 1;
+                    self.last_date = Some(date);
+                }
+            }
+            _ => {
+                self.current_product = Some(product.to_owned());
+                self.day = 1;
+                self.last_date = Some(date);
+            }
+        }
+        self.day
+    }
+}
+
+/// The instant at which work starting from `cursor` actually begins: the first
+/// available interval that has not ended, clamped to its start. `None` when no
+/// available time remains.
+fn next_start(available: &[Interval], cursor: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    available
+        .iter()
+        .find(|av| av.end > cursor)
+        .map(|av| cursor.max(av.start))
+}
+
+/// The production date owning an instant on a resource: the earliest production
+/// date among the resource's shift instances that contain it. Falls back to the
+/// site-zone calendar date when no shift contains it (a tail past the horizon).
+fn production_date_of(resolved: &Resolved, resource: &str, t: DateTime<Utc>) -> NaiveDate {
+    let mut best: Option<NaiveDate> = None;
+    for s in &resolved.shift_instances {
+        if s.resources.iter().any(|r| r == resource)
+            && s.start <= t
+            && t < s.end
+            && best.is_none_or(|d| s.production_date < d)
+        {
+            best = Some(s.production_date);
+        }
+    }
+    best.unwrap_or_else(|| t.with_timezone(&resolved.zone).date_naive())
+}
+
+/// Effective unit seconds on ramp day `day`: `ceil(base_seconds / efficiency)`
+/// computed as an exact integer ceiling over the micro-unit efficiency. The
+/// last profile entry persists for days beyond the profile length. Overflow of
+/// the supported duration range is rejected, never wrapped.
+fn ramp_unit_seconds(
+    unit_min: i64,
+    profile: &[i64],
+    day: usize,
+    product: &str,
+) -> Result<i64, BobbinError> {
+    let base = i128::from(unit_min) * 60;
+    let micro = profile[day.min(profile.len()) - 1];
+    let scale = i128::from(crate::model::EFFICIENCY_SCALE);
+    let eff = (base * scale + i128::from(micro) - 1) / i128::from(micro);
+    i64::try_from(eff).map_err(|_| {
+        BobbinError::new(
+            ErrorCode::ArithmeticOverflow,
+            format!(
+                "ramp-up unit time for '{}' exceeds the supported duration range",
+                product
+            ),
+        )
+    })
+}
+
 /// Run the full schedule.
 pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     let rows = capacity(resolved)?;
@@ -349,6 +451,9 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     let mut released_units: Vec<(String, u64, DateTime<Utc>)> = Vec::new(); // (product, unit, finish)
     let mut deferred: BTreeMap<String, u64> = BTreeMap::new();
     let mut last_drum_product: Option<String> = None;
+    let mut drum_tracker = RampTracker::default();
+    // product -> (nominal run seconds, effective run seconds) over scheduled units.
+    let mut ramp_acc: BTreeMap<String, (i128, i128)> = BTreeMap::new();
 
     // Defer the current product's remaining quantity and every later product.
     let defer_from = |deferred: &mut BTreeMap<String, u64>, product: &str, remaining: u64| {
@@ -398,12 +503,33 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             }
         }
 
+        let curve = resolved.learning_curves.get(product).map(|v| v.as_slice());
         let mut scheduled_qty: u64 = 0;
         for unit in 1..=qty {
-            let res = consume(&drum_available, cursor, unit_min);
+            // Without a learning curve the nominal consume path is unchanged,
+            // so an input without curves stays byte-identical. With a curve the
+            // unit consumes its exact ramped seconds for the day it starts in.
+            let res = match curve {
+                None => consume(&drum_available, cursor, unit_min),
+                Some(profile) => {
+                    let Some(start_inst) = next_start(&drum_available, cursor) else {
+                        defer_from(&mut deferred, product, qty - scheduled_qty);
+                        break 'outer;
+                    };
+                    let date = production_date_of(resolved, &drum, start_inst);
+                    let day = drum_tracker.day_for(product, date);
+                    let eff = ramp_unit_seconds(unit_min, profile, day, product)?;
+                    consume_seconds(&drum_available, cursor, eff)
+                }
+            };
             if res.remaining_seconds == 0 {
                 let start = res.segments[0].start;
                 let end = res.segments.last().unwrap().end;
+                if curve.is_some() {
+                    let entry = ramp_acc.entry(product.clone()).or_insert((0, 0));
+                    entry.0 += i128::from(unit_min) * 60;
+                    entry.1 += i128::from(total_seconds(&res.segments));
+                }
                 drum_ops.push(OperationRecord {
                     product: product.clone(),
                     unit,
@@ -446,10 +572,12 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             }
         }
     }
+    let mut downstream_trackers: BTreeMap<String, RampTracker> = BTreeMap::new();
     for r in &resolved.resources {
         if *r != drum {
             downstream.insert(r.clone(), Vec::new());
             downstream_setups.insert(r.clone(), Vec::new());
+            downstream_trackers.insert(r.clone(), RampTracker::default());
         }
     }
     for (product, unit, drum_finish) in &released_units {
@@ -508,7 +636,20 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             }
 
             let unit_min = step.minutes as i64;
-            let mut res = consume(avail, start, unit_min);
+            let curve = resolved.learning_curves.get(product).map(|v| v.as_slice());
+            let mut res = match curve {
+                None => consume(avail, start, unit_min),
+                Some(profile) => {
+                    let start_inst = next_start(avail, start).unwrap_or(start);
+                    let date = production_date_of(resolved, &step.resource, start_inst);
+                    let day = downstream_trackers
+                        .get_mut(&step.resource)
+                        .expect("downstream tracker initialized")
+                        .day_for(product, date);
+                    let eff = ramp_unit_seconds(unit_min, profile, day, product)?;
+                    consume_seconds(avail, start, eff)
+                }
+            };
             let tail = res.remaining_seconds > 0;
             let spillover_minutes = if tail {
                 // Exact remaining work; the consumed part plus the tail sum to
@@ -517,6 +658,11 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             } else {
                 0
             };
+            if curve.is_some() {
+                let entry = ramp_acc.entry(product.clone()).or_insert((0, 0));
+                entry.0 += i128::from(unit_min) * 60;
+                entry.1 += i128::from(total_seconds(&res.segments));
+            }
             let op_start = res.segments.first().map(|s| s.start).unwrap_or(res.next);
             let op_end = res.next;
             downstream
@@ -662,6 +808,41 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         })
         .collect();
 
+    // --- Learning-curve ramp report ---
+    // One entry per style that declares a curve, in drum sequence order. A
+    // style whose units were all deferred reports zero run time and zero loss.
+    let mut ramp: Vec<ProductRamp> = Vec::new();
+    for product in &resolved.sequence {
+        if !resolved.learning_curves.contains_key(product) {
+            continue;
+        }
+        let (nominal, effective) = ramp_acc.get(product).copied().unwrap_or((0, 0));
+        let nominal = i64::try_from(nominal).map_err(|_| {
+            BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                format!(
+                    "ramp run time for '{}' overflows the supported range",
+                    product
+                ),
+            )
+        })?;
+        let effective = i64::try_from(effective).map_err(|_| {
+            BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                format!(
+                    "ramp run time for '{}' overflows the supported range",
+                    product
+                ),
+            )
+        })?;
+        ramp.push(ProductRamp {
+            product: product.clone(),
+            nominal_run_seconds: nominal,
+            effective_run_seconds: effective,
+            ramp_loss_seconds: effective - nominal,
+        });
+    }
+
     Ok(ScheduleOutput {
         site: resolved.site_name.clone(),
         zone: resolved.zone_name.clone(),
@@ -686,5 +867,6 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         released,
         deferred: deferred_batches,
         buffer_minutes,
+        ramp,
     })
 }

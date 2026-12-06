@@ -13,13 +13,14 @@ pub mod balance;
 pub mod calendar;
 pub mod capacity;
 pub mod error;
+pub mod gantt;
 pub mod interval;
 pub mod model;
 pub mod report;
 pub mod schedule;
 pub mod zone;
 
-pub use balance::{balance, BalanceInput, BalanceOutput};
+pub use balance::{balance, BalanceInput, BalanceOutput, OperatorInput};
 pub use error::{BobbinError, ErrorCode};
-pub use model::{resolve, DowntimeCategory, ScheduleInput};
-pub use schedule::{buffer_color, schedule, BufferColor, ScheduleOutput};
+pub use model::{resolve, DowntimeCategory, LearningCurveInput, ScheduleInput};
+pub use schedule::{buffer_color, schedule, BufferColor, ProductRamp, ScheduleOutput};

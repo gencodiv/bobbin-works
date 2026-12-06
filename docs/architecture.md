@@ -599,3 +599,335 @@ asserts every value.
   10.1016/j.ejor.2004.07.022 (SALBP-1/2 taxonomy; exact vs heuristic procedures).
 - ADR-001 (this file) for the interval timeline, TOC bottleneck definition, and
   boundary-validation discipline that both features extend.
+
+---
+
+# Bobbin Works ADR-003: Style Learning-Curve Ramp-Up, Operator Skill-Matrix Assignment, and SVG Gantt Export
+
+- Status: Accepted
+- Date: 2026-12-06
+- Driver: Wave 2 feature request (learning curve + skill matrix + Gantt timeline)
+- Scope: extends the ADR-001 interval core and the ADR-002 balance command; adds no dependency
+
+## 1. Goal and problem
+
+ADR-001 schedules nominal run time; ADR-002 adds sequence-dependent setup and
+nominal line balancing. Three garment-floor facts are still missing:
+
+1. A new style does not run at standard efficiency on its first days. Operators
+   and machines ramp up over several production days, so a short style run costs
+   more than its nominal work content. The scheduler must consume the *ramped*
+   unit time and report the ramp loss, so a planner can see the true cost of
+   short runs versus batching.
+2. A balanced line is staffed by real operators with different skill levels per
+   machine type. The achievable throughput depends on *who* works *which*
+   station. The assignment must minimize the bottleneck effective cycle time,
+   be deterministic, and fail loudly when a required machine type cannot be
+   staffed.
+3. A planner needs to *see* the schedule: every resource lane, the shift
+   windows, downtime, changeover setup (including post-shift spillover), and the
+   product run bars, in site local time, as a portable picture.
+
+This ADR fixes the ramp-up day model, the operator assignment objective and
+algorithm, the Gantt projection, their invariants, and their failure handling.
+All three features are additive: an input without `learning_curve`, without
+`operators`, and without `--svg` produces byte-identical output to ADR-002.
+
+## 2. Grounding: primary sources
+
+- **T. P. Wright, _Factors Affecting the Cost of Airplanes_**, Journal of the
+  Aeronautical Sciences 3(4), 122–128, 1936. DOI
+  <https://doi.org/10.2514/8.155>. The original learning-curve law: cumulative
+  average labor per unit falls by a fixed percentage each time cumulative output
+  doubles, the power law `Y = a X^b` with `b = ln(learning rate) / ln 2`. Informed
+  the *continuous power-law* design option (Option B in section 3) that this ADR
+  rejects in favor of a discrete daily profile, and the decision to treat the
+  ramp as a per-day efficiency on the unit time rather than a cumulative-average
+  cost curve.
+- **H. W. Kuhn, _The Hungarian method for the assignment problem_**, Naval
+  Research Logistics Quarterly 2(1–2), 83–97, 1955. DOI
+  <https://doi.org/10.1002/nav.3800020109>. The polynomial-time one-to-one
+  assignment algorithm built on König–Egerváry augmenting paths. Informed the
+  bipartite-matching feasibility test used inside the operator assignment
+  (section 4): a threshold admits a perfect matching exactly when every station
+  can be staffed within it.
+- **O. Gross, _The bottleneck assignment problem_**, RAND Paper P-1630, 1959;
+  surveyed in R. Burkard, M. Dell'Amico, S. Martello, _Assignment Problems_
+  (SIAM, 2009), ch. 6. Defines the *minimax* (linear bottleneck) assignment:
+  minimize the largest assigned pair cost, not the sum. Informed the objective
+  (minimize the bottleneck effective station cycle) and the threshold /
+  binary-search-plus-matching algorithm that solves it exactly.
+- **W. B. Helgeson and D. P. Birnie (1961)** and **A. Scholl and C. Becker
+  (2006)** (ADR-002): the RPW station assignment is unchanged; the skill matrix
+  staffs the stations RPW already produced, it does not re-balance them.
+- **Henry L. Gantt, _Work, Wages, and Profits_ (1910)** and the bar-chart
+  scheduling tradition it started: the Gantt chart is a time-scaled bar chart of
+  activities per resource. Informed the SVG projection (section 5): one lane per
+  resource, bars positioned by real instants, labelled in local wall clock.
+
+## 3. Learning-curve design options
+
+### Option A: discrete daily efficiency profile (chosen)
+
+A style declares `daily_efficiency: [e1, e2, ...]`, each in `(0, 1]`. On ramp day
+`d` the effective unit time is `ceil(base_seconds / e_d)`; the last entry
+persists for every later day (`day 5+: 100%` in the request). The day counter is
+per resource and per style run: it counts the distinct production dates on which
+the resource has started a unit of the current style, begins at 1, and resets
+when the resource switches to a different style. A unit is attributed to the
+production date of the shift it *starts* in (ADR-001 shift attribution), so a
+unit that pauses overnight keeps its start day's efficiency.
+
+This is piecewise-constant, exact to the second, hand-traceable, and matches how
+a garment floor actually plans a style ramp (a day-by-day efficiency table). The
+efficiency quantizes to micro-units (`× 1e6`) at the boundary so the ceiling is
+an exact integer division `ceil(base_seconds × 1e6 / micro)`, never a
+floating-point division. `0 < efficiency <= 1` is validated loudly; a value that
+rounds to zero micro-units is rejected.
+
+### Option B: continuous Wright power-law
+
+`effective_unit_time(X) = a X^b` over cumulative units `X`, the Wright (1936)
+law. smoother and grounded in the airframe literature, but it requires
+floating-point exponentiation (no exact integer ceiling), the cumulative-unit
+index is ambiguous across a multi-resource route and across style resets, and a
+reviewer cannot reproduce a unit's time by hand without a calculator. It also
+models *cumulative average* cost, not the *marginal* day efficiency a planner
+sets. Rejected for v1 on determinism, exactness, and hand-verifiability grounds;
+the discrete profile is the conservative, auditable choice. The power law remains
+a future option if a site supplies a fitted curve.
+
+### Scope: every resource (chosen) vs drum only
+
+The ramp applies to every resource on the style's route, each with its own day
+counter, because each sewing line / machine ramps independently. The ramp report
+aggregates nominal vs effective run seconds across all of a style's scheduled
+unit-steps.
+
+### Demand stays nominal (chosen) vs ramp-aware demand
+
+`demand_minutes`, the bottleneck comparison, and `shortfall_minutes` keep their
+ADR-001/002 meaning: nominal work content plus setup. The ramp is an *execution*
+efficiency loss whose day distribution depends on the schedule itself, so it
+cannot be pre-computed for demand without re-running the schedule (a circular
+dependency). The schedule consumes the ramped seconds and reports the loss
+(`ramp_loss_seconds`); when the ramp overruns the horizon the affected units
+defer whole, exactly like a nominal overrun, and `actual_utilization` reflects
+the real time spent. The ADR-001 "zero shortfall ⇒ work fits" invariant therefore
+holds for nominal work content; with a curve, the ramp report and the deferred
+batches surface the additional execution cost. This is a deliberate, documented
+scope decision that keeps the change additive and backward compatible.
+
+## 4. Operator skill-matrix design options
+
+### Option A: greedy station-order assignment
+
+Walk stations in order and give each the fastest available qualified operator.
+Simple and deterministic, but not optimal: spending the fastest operator on an
+early small station can leave a later large station with a slow operator and a
+worse bottleneck. Rejected because the request asks to *minimize* the bottleneck
+effective cycle, and a heuristic gap would be invisible.
+
+### Option B: exact minimax threshold + matching (chosen)
+
+The effective cycle of station `s` under operator `o` is the exact rational
+`cycle_s / multiplier_o` (both quantized to micro-units; the common `1e6` factor
+cancels in every comparison, so i128 cross-multiplication is exact and cannot
+overflow). The objective is the linear bottleneck assignment (Gross 1959):
+minimize the largest effective cycle over all stations.
+
+Algorithm: collect every achievable effective cycle as a candidate threshold,
+sort and deduplicate by exact rational equality, and binary-search the smallest
+threshold that admits a perfect matching of stations to qualified operators
+(Kuhn 1955 augmenting-path matching, adjacency in operator-id order). Feasibility
+is monotone in the threshold, so binary search is valid. Among all optimal
+assignments the lexicographically smallest by (station order, operator id) is
+then constructed: station by station, take the lowest-id operator that still
+admits a perfect matching of the remaining stations. This makes equal-effective
+operators tie-break on the lower id, deterministically.
+
+The station packing itself is the unchanged ADR-002 RPW assignment; the skill
+matrix staffs those stations. `InfeasibleBalance` is raised when no threshold
+admits a perfect matching — too few operators overall, or a machine type with
+fewer skilled operators than stations needing it (the message names the cause).
+
+### Reported effective metrics
+
+- per station: `assigned_operator`, `operator_efficiency` (the multiplier),
+  `effective_cycle_minutes = cycle / multiplier`;
+- `effective_bottleneck_station` / `effective_bottleneck_cycle_time_minutes`
+  (largest effective cycle, ties lowest station number);
+- `effective_throughput_per_shift = available_shift_minutes /
+  effective_bottleneck_cycle`;
+- `effective_balance_efficiency = sum(effective_cycle) / (stations ×
+  effective_bottleneck_cycle)`, a fraction in `[0, 1]` (the effective-cycle analog
+  of the nominal balance efficiency, since `sum(nominal cycle) = sum(smv)`).
+
+The nominal fields (`bottleneck_station`, `line_balance_efficiency`,
+`theoretical_max_throughput_per_shift`, ...) are unchanged. A multiplier may
+exceed 1 (faster than standard) or be below 1 (a trainee); it must be positive.
+
+## 5. SVG Gantt design options
+
+### Option A: a charting dependency
+
+Pull a plotting crate. Adds a dependency and its license/provenance surface for
+a picture that is a pure projection of data the scheduler already has. Rejected
+per the zero-dependency discipline.
+
+### Option B: self-contained string projection (chosen)
+
+`gantt::svg(output, downtime)` formats a standalone SVG document: one lane per
+resource (drum first, then downstream in name order), shift-window backgrounds,
+downtime blocks, setup segments, and product run bars. Bars are positioned by
+real UTC instants (exact elapsed time across DST) and labelled in the site zone;
+a run or setup that tails past the final shift end is drawn lighter and dashed so
+spillover is never mistaken for in-shift work. Products take a fixed palette in
+first-appearance order; names are XML-escaped. The same input always produces
+byte-identical SVG. The CLI `schedule --svg PATH` writes the file and still prints
+the normal report; the renderer reads downtime from the resolved model (it is not
+added to `ScheduleOutput`, which would change the JSON of existing inputs).
+
+## 6. Decision
+
+Bobbin Works consumes a discrete per-day learning-curve efficiency on every
+resource (Option A), staffs the RPW stations with an exact minimax operator
+assignment (Option B), and exports a dependency-free SVG Gantt projection
+(Option B). All three are additive and backward compatible.
+
+## 7. Invariants
+
+- A ramped unit consumes exactly `ceil(base_seconds × 1e6 / micro_d)` seconds of
+  available time, split across downtime and shift boundaries like nominal work;
+  its in-shift segments never intersect downtime. The day `d` is the count of
+  distinct production dates the resource has started the current style, reset on
+  a style change; the last profile entry persists for later days.
+- `ramp_loss_seconds = effective_run_seconds − nominal_run_seconds >= 0` per
+  style (efficiency `<= 1` never speeds a unit up); a fully deferred style
+  reports zero run time and zero loss. Only styles declaring a curve appear.
+- Without a `learning_curve`, the nominal `consume` path is used unchanged, so
+  the schedule is byte-identical to ADR-002.
+- The operator assignment is a perfect matching: every station gets exactly one
+  qualified operator, every operator staffs at most one station. The bottleneck
+  effective cycle equals the smallest feasible threshold (optimal); the chosen
+  assignment is the lexicographically smallest optimal one. Effective balance
+  efficiency is in `[0, 1]`.
+- Without `operators`, no effective field is emitted; the balance is
+  byte-identical to ADR-002.
+- The SVG is a deterministic, self-contained projection: no external reference,
+  XML-escaped labels, one lane per resource, spillover distinguished. It changes
+  no schedule number.
+- Exact-second accounting throughout: i128 intermediates, guarded overflow, minute
+  counters truncate only at the aggregate (ADR-001/002 discipline).
+
+## 8. Failure handling
+
+Validation lives at the boundary. Reused codes:
+
+- `InvalidInput`: a learning-curve efficiency outside `(0, 1]`, non-finite, or
+  rounding to zero micro-units; an empty `daily_efficiency`; an empty or
+  duplicate operator id; an empty skill machine type; a non-positive or
+  non-finite skill multiplier.
+- `InfeasibleBalance`: the stations cannot all be staffed (too few operators, or
+  a machine type without enough skilled operators). The message names the cause.
+- `ArithmeticOverflow`: a ramped unit time or a ramp run-time aggregate exceeding
+  the supported range; a skill multiplier exceeding the supported range.
+
+A JSON float literal that overflows `f64` is rejected by the parser before
+resolution, as in ADR-002.
+
+## 9. Worked acceptance examples
+
+### 9.1 Multi-day ramp with a style reset (`examples/learning_curve.json`)
+
+Site UTC, one `Line`, DAY 08:00–16:00 (28800 s) on 2026-01-05..08. Tee base 8 min
+(480 s), profile `[0.6, 0.8, 1.0]` → day seconds 800 / 600 / 480; quantity 90.
+Polo base 480 s, profile `[0.5, 1.0]` → 960 / 480; quantity 30. Sequence Tee,
+Polo; changeover Tee→Polo 16 min (960 s).
+
+| Day | Style | Eff | s/unit | Units | Window |
+| --- | --- | --- | --- | --- | --- |
+| Jan 5 | Tee | 0.6 | 800 | 36 | 08:00–16:00 |
+| Jan 6 | Tee | 0.8 | 600 | 48 | 08:00–16:00 |
+| Jan 7 | Tee | 1.0 | 480 | 6 | 08:00–08:48 |
+| Jan 7 | setup | — | 960 s | — | 08:48–09:04 |
+| Jan 7 | Polo | 0.5 | 960 | 26 | 09:04–16:00 |
+| Jan 8 | Polo | 1.0 | 480 | 4 | 08:00–08:32 |
+
+Polo resets to day 1 on Jan 7 (its first unit is 960 s, not Tee's day-4 rate).
+Nothing defers. Ramp loss, hand-summed:
+
+- Tee nominal `90 × 480 = 43200` s; effective `36×800 + 48×600 + 6×480 = 60480` s;
+  loss **17280 s**.
+- Polo nominal `30 × 480 = 14400` s; effective `26×960 + 4×480 = 26880` s; loss
+  **12480 s**.
+
+Nominal demand 960 min + setup 16 min vs 1920 min available → no bottleneck
+(protective capacity); actual utilization `1472/1920 = 76.7%` reflects the ramp.
+`tests/learning_curve.rs::hand_traced_multi_day_ramp_and_reset` asserts every
+instant and both ramp losses.
+
+### 9.2 Skilled Dress-101 (`examples/balance_skilled.json`)
+
+The ADR-002 six-operation balance (takt 1.2 min, nominal bottleneck S4 1.2 min,
+efficiency 63.9%, throughput 400) plus operators anna (overlock 1.25), ben
+(overlock 1.0), cara (overlock 0.8), dan (single-needle 1.5), eve (single-needle
+1.0), fay (manual 1.0). Optimal assignment:
+
+| Station | Machine | Cycle | Operator | Eff | Effective cycle |
+| --- | --- | --- | --- | --- | --- |
+| S1 | overlock | 0.6 | cara | 0.8 | 0.75 |
+| S2 | single-needle | 1.0 | dan | 1.5 | 0.667 |
+| S3 | overlock | 0.8 | ben | 1.0 | 0.8 |
+| S4 | overlock | 1.2 | anna | 1.25 | 0.96 |
+| S5 | single-needle | 0.6 | eve | 1.0 | 0.6 |
+| S6 | manual | 0.4 | fay | 1.0 | 0.4 |
+
+The fastest overlock operator (anna) takes the largest overlock station (S4), so
+the effective bottleneck is `1.2 / 1.25 = 0.96` min — the lower bound, since no
+operator is faster on overlock. Effective throughput `480 / 0.96 = 500` units;
+effective balance efficiency `sum(effective) / (6 × 0.96) = 4.17667 / 5.76 =
+72.5%`. `tests/skill_matrix.rs::hand_traced_skill_matrix_assignment` asserts every
+value.
+
+## 10. Compatibility
+
+- `Product.learning_curve` is optional (`#[serde(default)]`); absent → nominal
+  consume path, byte-identical schedule, no `ramp` block in JSON.
+- `BalanceInput.operators` is optional; absent → no effective fields, the balance
+  serializes exactly as ADR-002.
+- `schedule --svg PATH` is an optional flag; without it the CLI is unchanged. The
+  SVG renderer is a new module; `ScheduleOutput` gains only the skipped-when-empty
+  `ramp` field, so an unchanged schedule serializes byte-identically (verified
+  against `main` for `berlin.json`, `changeover.json`, and `balance.json`).
+- No dependency, license, or MSRV change. New code uses only stable features
+  available since Rust 1.82 (`is_none_or`) and 1.73 (`div_ceil`), within the
+  documented 1.85 MSRV.
+
+## 11. Tradeoffs accepted
+
+- The discrete daily profile is a simplification of the continuous Wright law; we
+  accept it for exactness, determinism, and hand-verifiability.
+- Demand stays nominal; the ramp loss is reported separately rather than folded
+  into the bottleneck load, because the day distribution is schedule-dependent.
+  A planner reads the ramp report alongside shortfall.
+- The minimax assignment is exact but exponential-free only because matching is
+  polynomial; for very large station/operator counts the binary search runs
+  `O(log candidates)` matchings, acceptable for line-sized inputs.
+- The Gantt positions bars by real instants and labels in local time; across a
+  DST transition the local labels jump while bar widths stay exact, which is the
+  honest representation of elapsed time.
+
+## 12. Sources read this session
+
+- T. P. Wright (1936), Journal of the Aeronautical Sciences 3(4), 122–128, DOI
+  10.2514/8.155 (learning-curve power law; the rejected continuous option).
+- H. W. Kuhn (1955), Naval Research Logistics Quarterly 2(1–2), 83–97, DOI
+  10.1002/nav.3800020109 (augmenting-path matching for the feasibility test).
+- O. Gross (1959), RAND P-1630, and Burkard, Dell'Amico, Martello, _Assignment
+  Problems_ (SIAM, 2009), ch. 6 (the bottleneck / minimax assignment objective
+  and threshold algorithm).
+- H. L. Gantt (1910), _Work, Wages, and Profits_ (the time-scaled bar chart).
+- ADR-001 and ADR-002 (this file) for the interval timeline, exact-second
+  accounting, RPW balancing, and boundary-validation discipline these features
+  extend.

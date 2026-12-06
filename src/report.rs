@@ -307,6 +307,18 @@ pub fn human(output: &ScheduleOutput) -> String {
     }
     s.push('\n');
 
+    // Learning-curve ramp-up cost per style (only when a curve is declared).
+    if !output.ramp.is_empty() {
+        s.push_str("Learning-curve ramp-up (nominal vs effective run time)\n");
+        for r in &output.ramp {
+            s.push_str(&format!(
+                "  {:12} nominal {:>7} s  effective {:>7} s  ramp loss {:>7} s\n",
+                r.product, r.nominal_run_seconds, r.effective_run_seconds, r.ramp_loss_seconds
+            ));
+        }
+        s.push('\n');
+    }
+
     s.push_str(&format!("Time buffer: {} min\n", output.buffer_minutes));
 
     s
@@ -342,16 +354,38 @@ pub fn balance_human(output: &crate::balance::BalanceOutput) -> String {
     ));
     s.push_str(&format!("Stations used: {}\n\n", output.station_count));
 
-    s.push_str("  Station  Machine          Cycle (min)  Idle (min)  Operations\n");
+    let skilled = output
+        .stations
+        .iter()
+        .any(|st| st.assigned_operator.is_some());
+    if skilled {
+        s.push_str("  Station  Machine          Cycle (min)  Idle (min)  Operator     Eff    Eff cycle (min)  Operations\n");
+    } else {
+        s.push_str("  Station  Machine          Cycle (min)  Idle (min)  Operations\n");
+    }
     for st in &output.stations {
-        s.push_str(&format!(
-            "  {:7}  {:15}  {:>11.3}  {:>10.3}  {}\n",
-            st.id,
-            st.machine_type,
-            st.cycle_time_minutes,
-            st.idle_time_minutes,
-            st.operations.join(", ")
-        ));
+        if skilled {
+            s.push_str(&format!(
+                "  {:7}  {:15}  {:>11.3}  {:>10.3}  {:11}  {:>5.2}  {:>15.3}  {}\n",
+                st.id,
+                st.machine_type,
+                st.cycle_time_minutes,
+                st.idle_time_minutes,
+                st.assigned_operator.as_deref().unwrap_or("-"),
+                st.operator_efficiency.unwrap_or(0.0),
+                st.effective_cycle_minutes.unwrap_or(0.0),
+                st.operations.join(", ")
+            ));
+        } else {
+            s.push_str(&format!(
+                "  {:7}  {:15}  {:>11.3}  {:>10.3}  {}\n",
+                st.id,
+                st.machine_type,
+                st.cycle_time_minutes,
+                st.idle_time_minutes,
+                st.operations.join(", ")
+            ));
+        }
     }
     s.push('\n');
 
@@ -371,6 +405,32 @@ pub fn balance_human(output: &crate::balance::BalanceOutput) -> String {
         "Theoretical max throughput: {:.1} units per {} min shift\n",
         output.theoretical_max_throughput_per_shift, output.available_shift_minutes
     ));
+
+    if skilled {
+        s.push('\n');
+        s.push_str("Operator skill matrix (effective line)\n");
+        if let (Some(bn), Some(cycle)) = (
+            &output.effective_bottleneck_station,
+            output.effective_bottleneck_cycle_time_minutes,
+        ) {
+            s.push_str(&format!(
+                "  Effective bottleneck station: {} (cycle {:.3} min)\n",
+                bn, cycle
+            ));
+        }
+        if let Some(t) = output.effective_throughput_per_shift {
+            s.push_str(&format!(
+                "  Effective throughput: {:.1} units per {} min shift\n",
+                t, output.available_shift_minutes
+            ));
+        }
+        if let Some(e) = output.effective_balance_efficiency {
+            s.push_str(&format!(
+                "  Effective balance efficiency: {:.1}%\n",
+                e * 100.0
+            ));
+        }
+    }
 
     s
 }

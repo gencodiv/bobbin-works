@@ -76,11 +76,26 @@ pub struct RouteStep {
     pub minutes: u64,
 }
 
+/// Optional per-style learning-curve ramp-up. `daily_efficiency[d - 1]` is the
+/// efficiency on the `d`-th production day of running the style on a resource
+/// (the counter resets when the resource switches to a different style); the
+/// last entry persists for every later day. Each value must lie in `(0, 1]`.
+/// Absent from a product, its units run at the nominal route time exactly as
+/// before.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningCurveInput {
+    pub daily_efficiency: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Product {
     pub name: String,
     pub route: Vec<RouteStep>,
+    /// Optional style learning-curve ramp-up profile.
+    #[serde(default)]
+    pub learning_curve: Option<LearningCurveInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,8 +222,46 @@ pub struct Resolved {
     pub recurring: bool,
     /// Sequence-dependent setup times per product transition.
     pub changeovers: ResolvedChangeovers,
+    /// Validated learning-curve profiles: product name -> daily efficiency in
+    /// micro-units (efficiency × [`EFFICIENCY_SCALE`], exact integers). Only
+    /// products that declare a `learning_curve` appear here.
+    pub learning_curves: BTreeMap<String, Vec<i64>>,
     /// Last materialized production date (for the next-production-date of deferred work).
     pub last_production_date: NaiveDate,
+}
+
+/// Decimal resolution of an efficiency or skill multiplier. The boundary
+/// quantizes a fractional efficiency to this many micro-units so the schedule
+/// can use exact integer ceiling arithmetic instead of floating-point division.
+pub(crate) const EFFICIENCY_SCALE: i64 = 1_000_000;
+
+/// Validate a learning-curve efficiency and quantize it to micro-units. The
+/// value must be finite and lie in `(0, 1]`; a value that rounds to zero
+/// micro-units is rejected rather than silently treated as no capacity.
+fn efficiency_micro(e: f64, context: &str) -> Result<i64, BobbinError> {
+    if !e.is_finite() {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            format!("{} must be a finite efficiency", context),
+        ));
+    }
+    if e <= 0.0 || e > 1.0 {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            format!("{} must be in (0, 1], got {}", context, e),
+        ));
+    }
+    let micro = (e * EFFICIENCY_SCALE as f64).round();
+    if micro < 1.0 {
+        return Err(BobbinError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "{} rounds to zero efficiency; the resolution is 1e-6",
+                context
+            ),
+        ));
+    }
+    Ok(micro as i64)
 }
 
 fn parse_time(s: &str) -> Result<NaiveTime, BobbinError> {
@@ -514,6 +567,31 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
         }
     }
 
+    // Learning curves: validate each declared profile into exact micro-units.
+    let mut learning_curves: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for p in &input.products {
+        if let Some(lc) = &p.learning_curve {
+            if lc.daily_efficiency.is_empty() {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "product '{}' learning_curve.daily_efficiency must not be empty",
+                        p.name
+                    ),
+                ));
+            }
+            let mut micros = Vec::with_capacity(lc.daily_efficiency.len());
+            for (i, &e) in lc.daily_efficiency.iter().enumerate() {
+                let context = format!(
+                    "product '{}' learning_curve.daily_efficiency[{}]",
+                    p.name, i
+                );
+                micros.push(efficiency_micro(e, &context)?);
+            }
+            learning_curves.insert(p.name.clone(), micros);
+        }
+    }
+
     // Orders.
     let mut orders: BTreeMap<String, u64> = BTreeMap::new();
     for o in &input.orders {
@@ -662,6 +740,7 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
             entries: changeover_entries,
             default_seconds: default_changeover_seconds,
         },
+        learning_curves,
         last_production_date,
     })
 }
