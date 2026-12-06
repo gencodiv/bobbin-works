@@ -678,3 +678,30 @@ fn downstream_setup_spillover_is_flagged_and_excluded_from_utilization() {
     assert_eq!(setup_json["in_shift_setup_seconds"], 60);
     assert_eq!(setup_json["spillover_setup_seconds"], 120);
 }
+
+#[test]
+fn shortfall_ceiling_overflow_is_rejected_not_wrapped_negative() {
+    // Zero available capacity, i64::MAX minutes of run demand + 1 second of
+    // setup -> ceil_minutes((i64::MAX * 60 + 1 + 59) / 60) would overflow i64
+    // if unchecked. Must return ArithmeticOverflow instead of wrapping negative.
+    let mut v = two_product_base();
+    // Cover Mill's shift completely with downtime -> 0 available seconds.
+    v["reason_codes"] = serde_json::json!([{"code": "PM-01", "category": "planned"}]);
+    v["downtime"] = serde_json::json!([
+        {"resource": "Mill", "start": "2026-01-05T08:00:00", "end": "2026-01-05T16:00:00", "reason": "PM-01", "category": "planned"}
+    ]);
+    v["products"] = serde_json::json!([
+        {"name": "A", "route": [{"resource": "Mill", "minutes": 1}]},
+        {"name": "B", "route": [{"resource": "Mill", "minutes": 1}]}
+    ]);
+    v["orders"] = serde_json::json!([
+        {"product": "A", "quantity": i64::MAX - 1},
+        {"product": "B", "quantity": 1}
+    ]);
+    v["changeovers"] = serde_json::json!({
+        "default_changeover_minutes": 1.0 / 60.0
+    });
+    let resolved = resolve_json(&v.to_string()).unwrap();
+    let err = schedule(&resolved).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ArithmeticOverflow);
+}

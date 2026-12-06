@@ -54,9 +54,10 @@ pub struct Bottleneck {
 }
 
 /// Convert a non-negative exact second count to whole minutes for display,
-/// rounding up. Callers guarantee the minute result fits i64.
+/// rounding up. Callers validate `(total_secs + 59) / 60 <= i64::MAX`, and
+/// saturating conversion guarantees it can never wrap negative.
 pub(crate) fn ceil_minutes(seconds: i128) -> i64 {
-    ((seconds + 59) / 60) as i64
+    i64::try_from((seconds + 59) / 60).unwrap_or(i64::MAX)
 }
 
 /// Compute the available intervals (shift union minus downtime) per resource.
@@ -226,7 +227,7 @@ pub fn capacity(resolved: &Resolved) -> Result<Vec<ResourceCapacity>, BobbinErro
         // setup. The minute aggregate must stay in the supported i64 range.
         let run_secs = i128::from(load) * 60;
         let total_secs = run_secs + setup_secs;
-        if total_secs / 60 > i128::from(i64::MAX) {
+        if (total_secs + 59) / 60 > i128::from(i64::MAX) {
             return Err(BobbinError::new(
                 ErrorCode::ArithmeticOverflow,
                 format!(

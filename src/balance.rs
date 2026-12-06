@@ -454,24 +454,25 @@ pub fn balance(input: &BalanceInput) -> Result<BalanceOutput, BobbinError> {
             break;
         }
         if !placed {
-            if let Some(limit) = input.station_count {
-                if stations.len() as u64 >= limit {
-                    return Err(BobbinError::new(
-                        ErrorCode::InfeasibleBalance,
-                        format!(
-                            "station_count {} is infeasible: the RPW heuristic assignment needs {} stations",
-                            limit,
-                            stations.len() + 1
-                        ),
-                    ));
-                }
-            }
             station_of.insert(op.id.as_str(), stations.len());
             stations.push(StationAcc {
                 machine_type: op.machine_type.as_str(),
                 load_seconds: op.smv_seconds,
                 ops: vec![op.id.as_str()],
             });
+        }
+    }
+
+    if let Some(limit) = input.station_count {
+        if stations.len() as u64 > limit {
+            return Err(BobbinError::new(
+                ErrorCode::InfeasibleBalance,
+                format!(
+                    "station_count {} is infeasible: the RPW heuristic assignment needs {} stations",
+                    limit,
+                    stations.len()
+                ),
+            ));
         }
     }
 
