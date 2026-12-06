@@ -1,6 +1,6 @@
 [package]
 name = "bobbin-works"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Finite-capacity production scheduling: interval-based shift calendars, downtime, site time zones, and bottleneck detection"

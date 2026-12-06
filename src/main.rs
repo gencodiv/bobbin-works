@@ -47,6 +47,16 @@ enum Command {
         #[arg(short, long)]
         input: PathBuf,
     },
+    /// Analyze overtime cost against order late penalties.
+    Overtime {
+        /// Path to the schedule input JSON file (with optional `overtime`
+        /// allowances and order `due_at` / `late_penalty_per_hour`).
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Report format: human or json.
+        #[arg(short, long, default_value = "human")]
+        format: String,
+    },
     /// Balance a sewing line / multi-station operation breakdown (RPW).
     Balance {
         /// Path to the balance input JSON file.
@@ -145,6 +155,18 @@ fn run() -> Result<(), String> {
             // A fully valid input also schedules without error.
             schedule(&resolved).map_err(|e| e.to_string())?;
             println!("valid");
+        }
+        Command::Overtime { input, format } => {
+            parse_format(&format)?;
+            let input_model = read_json::<ScheduleInput>(&input)?;
+            let resolved = resolve(&input_model).map_err(|e| e.to_string())?;
+            let plan =
+                bobbin_works::overtime::overtime_plan(&resolved).map_err(|e| e.to_string())?;
+            if format == "json" {
+                println!("{}", report::overtime_json(&plan));
+            } else {
+                println!("{}", report::overtime_human(&plan));
+            }
         }
         Command::Balance { input, format } => {
             parse_format(&format)?;
