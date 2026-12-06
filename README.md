@@ -309,4 +309,7 @@ cargo build --release --locked
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Dual-licensed:
+
+- **Open Source:** GNU Affero General Public License v3.0 ([LICENSE](LICENSE)).
+- **Commercial:** A separate commercial license is available from the copyright holder for proprietary / closed-source integration without AGPL-3.0 copyleft obligations.
