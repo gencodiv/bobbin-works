@@ -139,3 +139,44 @@ bottleneck definition: setup is an interval-consuming activity counted in demand
 not a bucket scalar, so it splits exactly across downtime and shift boundaries.
 The worked acceptance examples in ADR-002 section 8 are reproduced by
 `tests/changeover.rs` and `tests/balance.rs`.
+
+## Learning curves, operator assignment, and Gantt export (ADR-003)
+
+These sources informed the Wave 2 learning-curve ramp-up, the operator
+skill-matrix assignment, and the SVG Gantt timeline.
+
+- **T. P. Wright, _Factors Affecting the Cost of Airplanes_**, Journal of the
+  Aeronautical Sciences 3(4), 122–128, 1936. DOI:
+  <https://doi.org/10.2514/8.155>. The original learning-curve law: cumulative
+  average labor per unit falls by a fixed percentage each doubling of cumulative
+  output, the power law `Y = a X^b` with `b = ln(learning rate) / ln 2`. Informed
+  the *continuous power-law* design option that ADR-003 section 3 rejects in
+  favor of a discrete, exact, hand-traceable daily efficiency profile, and the
+  choice to model a per-day marginal efficiency rather than a cumulative-average
+  cost curve.
+- **H. W. Kuhn, _The Hungarian method for the assignment problem_**, Naval
+  Research Logistics Quarterly 2(1–2), 83–97, 1955. DOI:
+  <https://doi.org/10.1002/nav.3800020109>. The polynomial-time one-to-one
+  assignment algorithm via König–Egerváry augmenting paths. Informed the
+  bipartite-matching feasibility test inside the operator assignment: a candidate
+  bottleneck threshold is feasible exactly when every station can be matched to a
+  qualified operator within it.
+- **O. Gross, _The bottleneck assignment problem_**, RAND Paper P-1630, 1959;
+  surveyed in **R. Burkard, M. Dell'Amico, S. Martello, _Assignment Problems_**,
+  SIAM, 2009, ch. 6. Defines the linear bottleneck (minimax) assignment —
+  minimize the largest assigned pair cost rather than the sum — and its
+  threshold / binary-search-plus-matching solution. Informed the operator
+  assignment objective (minimize the bottleneck effective station cycle) and the
+  exact algorithm ADR-003 section 4 ships, with a deterministic lowest-id
+  tie-break among optimal assignments.
+- **Henry L. Gantt, _Work, Wages, and Profits_**, 1910. The time-scaled bar chart
+  of activities per resource. Informed the SVG Gantt projection (ADR-003 section
+  5): one lane per resource, bars positioned by real instants and labelled in
+  site local time, with post-shift spillover distinguished.
+
+The discrete daily efficiency profile quantizes to micro-units at the boundary so
+the ramped unit time is an exact integer ceiling, preserving the ADR-001
+exact-second discipline. The skill matrix staffs the unchanged ADR-002 RPW
+stations; it does not re-balance them. The worked acceptance examples in ADR-003
+section 9 are reproduced by `tests/learning_curve.rs`, `tests/skill_matrix.rs`,
+and `tests/gantt.rs`.

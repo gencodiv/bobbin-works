@@ -115,7 +115,7 @@ bobbin-works materialize --zone Europe/Berlin --date 2026-03-28 --start 22:00 --
 ## CLI
 
 ```
-bobbin-works schedule    -i FILE [-f human|json]   Full schedule and report
+bobbin-works schedule    -i FILE [-f human|json] [--svg FILE]   Full schedule and report
 bobbin-works capacity    -i FILE [-f human|json]   Capacity and bottleneck only
 bobbin-works validate    -i FILE                   Validate; exit 0 when valid
 bobbin-works balance     -i FILE [-f human|json]   Balance a sewing line (RPW)
@@ -235,6 +235,51 @@ partition it exactly, and only the in-shift part counts toward
 ADR-002 for the design and a minute-by-minute worked example
 (`examples/changeover.json`).
 
+### Style learning-curve ramp-up (optional)
+
+A new style does not run at standard efficiency on its first days. Add a
+`learning_curve` to a product to model the multi-day ramp:
+
+```json
+{ "name": "Tee", "route": [ { "resource": "Line", "minutes": 8 } ],
+  "learning_curve": { "daily_efficiency": [0.6, 0.8, 1.0] } }
+```
+
+- `daily_efficiency[d - 1]` is the efficiency on ramp day `d`; each value must be
+  in `(0, 1]`. The last entry persists for every later day (so `[0.6, 0.8, 1.0]`
+  means day 1 at 60%, day 2 at 80%, day 3+ at 100%).
+- On day `d` the effective unit time is `ceil(base_seconds / efficiency_d)`,
+  computed as an **exact integer ceiling** (the efficiency quantizes to
+  micro-units at the boundary; no floating-point division). Negative, zero,
+  `> 1`, non-finite, empty, and rounding-to-zero values are rejected with a
+  machine-readable code.
+- The day counter is **per resource and per style run**: it counts the distinct
+  production dates on which the resource has started a unit of the style, begins
+  at 1, and **resets when the resource switches to a different style**. A unit
+  keeps the efficiency of the shift it *starts* in, even if it pauses overnight.
+  The curve applies to every resource on the route, each ramping independently.
+- The schedule consumes the ramped seconds through the same interval engine, so a
+  ramped unit pauses across downtime and shift boundaries like any other work and
+  defers whole if it cannot finish inside the horizon.
+- A `ramp` report gives, per style, `nominal_run_seconds`, `effective_run_seconds`,
+  and `ramp_loss_seconds` (their difference) — the true cost of short style runs
+  versus batching. Demand and the bottleneck stay **nominal** (work content plus
+  setup); the ramp loss is an execution cost surfaced separately, and
+  `actual_utilization` reflects the real time spent.
+
+When `learning_curve` is omitted the schedule is byte-identical to a schedule
+without the feature. Run the worked example (`examples/learning_curve.json`):
+
+```bash
+bobbin-works schedule --input examples/learning_curve.json
+```
+
+Tee (base 8 min, profile `[0.6, 0.8, 1.0]`) runs 36 units on day 1 (800 s each),
+48 on day 2 (600 s), 6 on day 3 (480 s); after a 16-min changeover Polo resets to
+day 1 (960 s) for 26 units, then 4 at 480 s. Hand-derived ramp loss: Tee
+`60480 − 43200 = 17280 s`, Polo `26880 − 14400 = 12480 s`. See ADR-003 section 9
+for the full day-by-day table.
+
 ## Line balancing (`balance`)
 
 `bobbin-works balance` assigns a style's operations to sewing stations with the
@@ -304,6 +349,77 @@ uses integer cross-multiplication, never floating-point rounding. RPW is a
 heuristic, not an optimal SALBP-1 solver; see ADR-002 for the alternatives
 considered.
 
+### Operator skill matrix (optional)
+
+Add `operators` to staff the balanced stations with real operators and report the
+achievable throughput:
+
+```json
+"operators": [
+  { "id": "anna", "skills": { "overlock": 1.25 } },
+  { "id": "ben",  "skills": { "overlock": 1.0 } },
+  { "id": "cara", "skills": { "overlock": 0.8 } },
+  { "id": "dan",  "skills": { "single-needle": 1.5 } },
+  { "id": "eve",  "skills": { "single-needle": 1.0 } },
+  { "id": "fay",  "skills": { "manual": 1.0 } }
+]
+```
+
+- Each skill maps a `machine_type` to an **efficiency multiplier**: the operator's
+  effective cycle on a station of that machine is `station_cycle / multiplier`.
+  A multiplier above 1 is faster than standard, below 1 slower; it must be
+  positive. An operator may be cross-skilled on several machine types.
+- One qualified operator is assigned to **every** station, minimizing the
+  bottleneck effective cycle time (the largest `station_cycle / multiplier`).
+  This is the exact minimax (bottleneck) assignment, solved by threshold search
+  plus bipartite matching — not a greedy heuristic. Equal-effective operators
+  tie-break deterministically on the **lower operator id**.
+- The station packing is the unchanged RPW assignment; the skill matrix staffs
+  those stations, it does not re-balance them.
+- If the stations cannot all be staffed — too few operators, or a `machine_type`
+  without enough skilled operators — the balance is rejected as
+  `InfeasibleBalance` with a message naming the cause. Duplicate or empty
+  operator ids and non-positive / non-finite multipliers are rejected.
+- Each station reports `assigned_operator`, `operator_efficiency`, and
+  `effective_cycle_minutes`; the line reports `effective_bottleneck_station`,
+  `effective_bottleneck_cycle_time_minutes`, `effective_throughput_per_shift`
+  (`available_shift_minutes / effective_bottleneck_cycle`), and
+  `effective_balance_efficiency` (`sum(effective_cycle) / (stations ×
+  effective_bottleneck_cycle)`). The nominal fields are unchanged.
+
+When `operators` is omitted the balance is byte-identical to a balance without the
+feature. Run the worked example (`examples/balance_skilled.json`):
+
+```bash
+bobbin-works balance --input examples/balance_skilled.json
+```
+
+The fastest overlock operator (anna, 1.25) takes the largest overlock station
+(S4, 1.2 min), so the effective bottleneck is `1.2 / 1.25 = 0.96 min`, effective
+throughput `480 / 0.96 = 500` units/shift (nominal 400), and effective balance
+efficiency 72.5%. See ADR-003 section 9 for the full assignment table.
+
+## SVG Gantt timeline (`schedule --svg`)
+
+`bobbin-works schedule --input FILE --svg gantt.svg` writes a clean,
+self-contained, zero-dependency SVG Gantt chart alongside the normal report:
+
+```bash
+bobbin-works schedule --input examples/berlin.json --svg gantt.svg
+```
+
+- One lane per resource (the drum first, then downstream resources in name order).
+- Shift windows, downtime blocks, changeover setup segments, and product run bars,
+  all in **site local time**. Bars are positioned by real instants, so elapsed
+  time is exact across a daylight-saving transition.
+- A run or setup that tails past the resource's final shift end is drawn lighter
+  and dashed, so **spillover is never mistaken for in-shift work**.
+- Products take a fixed palette in first-appearance order; a legend explains the
+  colors, setup, spillover, downtime, and shift. Names are XML-escaped.
+- The chart is a pure projection of the schedule: the same input always produces
+  byte-identical SVG, and it changes no schedule number. Without `--svg` the CLI
+  is unchanged.
+
 ## Output guarantees
 
 - **Available time** per resource = the union of its shift intervals minus its
@@ -348,6 +464,13 @@ considered.
   post-shift setup spillover is reported separately, never as in-shift work.
   When no changeovers are present these fields are zero and omitted
   from JSON, so output is byte-identical to a schedule without the feature.
+- **Learning-curve ramp-up** is reported per style as `nominal_run_seconds`,
+  `effective_run_seconds`, and `ramp_loss_seconds` (their difference, always
+  `>= 0`). The effective unit time is an exact integer ceiling
+  `ceil(base_seconds / efficiency_d)`; demand and the bottleneck stay nominal,
+  and a ramped unit that cannot finish inside the horizon defers whole. When no
+  product declares a curve the `ramp` block is omitted and the schedule is
+  byte-identical to a schedule without the feature.
 
 ## Time-zone and DST semantics
 
@@ -383,7 +506,9 @@ In scope: shift definition and materialized instances; working-time resolution
 including downtime; available/productive time (SEMI E10 state partition);
 bottleneck detection; a deterministic drum schedule and rope release; buffer
 colors; sequence-dependent changeover (setup) matrices; deterministic
-sewing-line / multi-station balancing (RPW); human and JSON reports.
+sewing-line / multi-station balancing (RPW); per-style learning-curve ramp-up;
+operator skill-matrix assignment (exact minimax); a self-contained SVG Gantt
+timeline export; human and JSON reports.
 
 Out of scope for v1:
 
@@ -448,8 +573,27 @@ bobbin-works balance --input examples/balance.json
 #   a negative changeover -> exit 1: InvalidInput
 ```
 
+Reproduce the Wave 2 worked examples (ADR-003 section 9) and check them against
+the tables above:
+
+```bash
+# Multi-day ramp: Tee loss 17280 s, Polo loss 12480 s, nothing deferred.
+bobbin-works schedule --input examples/learning_curve.json
+
+# The same schedule as a portable SVG Gantt chart.
+bobbin-works schedule --input examples/learning_curve.json --svg gantt.svg
+
+# Skilled Dress-101: effective bottleneck S4 0.96 min, throughput 500, eff. 72.5%.
+bobbin-works balance --input examples/balance_skilled.json
+
+# Failure paths through the same public interface:
+#   an efficiency outside (0, 1] -> exit 1: InvalidInput
+#   a machine type with no qualified operator -> exit 1: InfeasibleBalance
+```
+
 Run `cargo test --release --locked` for the full acceptance and regression suite
-(including `tests/changeover.rs` and `tests/balance.rs`).
+(including `tests/changeover.rs`, `tests/balance.rs`, `tests/learning_curve.rs`,
+`tests/skill_matrix.rs`, and `tests/gantt.rs`).
 
 ## Development
 

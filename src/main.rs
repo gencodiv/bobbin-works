@@ -31,6 +31,9 @@ enum Command {
         /// Report format: human or json.
         #[arg(short, long, default_value = "human")]
         format: String,
+        /// Optional path to write a self-contained SVG Gantt timeline.
+        #[arg(long)]
+        svg: Option<PathBuf>,
     },
     /// Compute capacity and the bottleneck only.
     Capacity {
@@ -87,11 +90,16 @@ fn parse_format(fmt: &str) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Schedule { input, format } => {
+        Command::Schedule { input, format, svg } => {
             parse_format(&format)?;
             let input_model = read_json::<ScheduleInput>(&input)?;
             let resolved = resolve(&input_model).map_err(|e| e.to_string())?;
             let output = schedule(&resolved).map_err(|e| e.to_string())?;
+            if let Some(path) = &svg {
+                let chart = bobbin_works::gantt::svg(&output, &resolved.downtime);
+                std::fs::write(path, chart)
+                    .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+            }
             if format == "json" {
                 println!("{}", report::json(&output));
             } else {
