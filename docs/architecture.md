@@ -1033,15 +1033,16 @@ single-minute single-resource steps first (minimizing total tardiness seconds
 first, total late penalty second; ties break on pair order), and when no single
 minute improves the objective it probes larger single-pair steps and
 synchronized same-date multi-resource steps (required when a balanced
-multi-station line must extend multiple stations together), refining any
-accepted jump by binary search to the smallest effective step. Once tardiness
-reaches zero or no probe improves the objective, a coordinate-wise reduction
-pass drops minutes whose removal does not worsen the objective, and a
-verification pass re-schedules every `−1 minute` reduction. `verified_minimal`
-certifies the coordinate-wise minimum: removing any granted minute strictly
-worsens the objective or is infeasible. This is a verified local minimum,
-**not** a global optimum over all extension vectors; the claim is exactly as
-strong as the check.
+multi-station line must extend multiple stations together), heuristically
+narrowing any accepted jump by binary halving (which avoids gross overshoot
+without claiming the earliest effective step when deferred-unit releases make
+tardiness non-monotone). Once tardiness reaches zero or no probe improves the
+objective, a coordinate-wise reduction pass drops minutes whose removal does
+not worsen the objective, and a verification pass re-schedules every `−1
+minute` reduction. `verified_minimal` certifies the coordinate-wise minimum:
+removing any granted minute strictly worsens the objective or is infeasible.
+This is a verified local minimum, **not** a global optimum over all extension
+vectors; the claim is exactly as strong as the check.
 
 ### Extension model: per-(resource, date) fragments (chosen)
 
@@ -1114,9 +1115,9 @@ Overtime:
   `penalty_saved = baseline − extended`; `net_cost_delta = cost − saved`.
 - `verified_minimal` is true iff for every granted pair, the exact `−1 minute`
   re-schedule strictly worsens `(total_tardiness, total_penalty)` or fails.
-- The search terminates: each ascent iteration grants one minute (bounded by
-  the summed caps); each reduction removes one. Deterministic tie-breaks make
-  repeated runs byte-identical.
+- The search terminates: each accepted ascent iteration adds at least one minute
+  (bounded by the summed caps); each accepted reduction step removes at least
+  one minute. Deterministic tie-breaks make repeated runs byte-identical.
 - All commands share input validation for `due_at`, `late_penalty_per_hour`,
   and `overtime` (so invalid syntax, non-existent local times, or conflicting
   duplicate-order due dates fail uniformly), while `schedule`, `capacity`, and

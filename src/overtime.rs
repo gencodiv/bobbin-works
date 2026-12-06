@@ -492,8 +492,12 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
 
             let Some(mut jump) = best_jump else { break };
 
-            // Refine the chosen jump downward by binary search to the smallest
-            // step achieving the same (or better) objective, avoiding overshoot.
+            // Heuristic binary-search refinement to shrink the chosen jump
+            // downward while preserving or improving the objective. Because
+            // releasing previously deferred units can make tardiness
+            // non-monotone in extension size, this is a deterministic halving
+            // heuristic rather than an exhaustive search for the earliest
+            // equally effective step.
             if jump.step > 1 {
                 let mut lo = 1_i64;
                 let mut hi = jump.step;

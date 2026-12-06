@@ -376,10 +376,12 @@ optional due dates and overtime allowances:
   extension is evaluated by **re-running the exact scheduler**, never
   estimated. The search minimizes total tardiness first and total late penalty
   second, granting single-minute steps first and falling back to multi-minute
-  and synchronized same-date multi-resource probes (refined to the minimum
-  effective step) when no single minute improves the objective, then removing
-  unneeded minutes and **verifying** that removing any remaining granted minute
-  worsens the outcome. The result is a verified coordinate-wise minimum
+  and synchronized same-date multi-resource probes (narrowed heuristically by
+  binary halving, which does not exhaustively guarantee the earliest effective
+  step when deferred-unit releases make tardiness non-monotone) when no single
+  minute improves the objective, then removing unneeded minutes and
+  **verifying** that removing any remaining granted minute worsens the
+  outcome. The result is a verified coordinate-wise minimum
   (`verified_minimal`), not a claim of global optimality; extensions that would
   make the schedule infeasible (e.g. move the bottleneck to a middle operation)
   are skipped, and non-finite monetary totals fail with `ArithmeticOverflow`.
