@@ -911,10 +911,17 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             prev_finish = op_end;
         }
         // Every unit of the group completes at the group's final operation
-        // end (the drum finish for a single-step route).
+        // end; on a single-step route each unit completes as it leaves the
+        // drum (zero-width WIP interval and zero lead time).
         let entry = flow_events.entry(product.clone()).or_default();
-        for &release in &group.releases {
-            entry.push((release, prev_finish));
+        if resolved.products[product].route.len() == 1 {
+            for &release in &group.releases {
+                entry.push((release, release));
+            }
+        } else {
+            for &release in &group.releases {
+                entry.push((release, prev_finish));
+            }
         }
     }
 

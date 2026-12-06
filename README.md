@@ -356,11 +356,14 @@ optional due dates and overtime allowances:
 ```
 
 - `due_at` is local wall-clock `YYYY-MM-DDTHH:MM:SS` in the site zone (DST
-  gaps are rejected). `late_penalty_per_hour` requires `due_at`; both rates
-  and `overtime_cost_per_hour` must be finite and non-negative, and
-  `max_overtime_minutes_per_day` non-negative. Unknown or duplicate overtime
-  resources are rejected. `schedule`, `capacity`, and `validate` ignore these
-  fields, so adding them changes no existing output.
+  gaps are rejected). `late_penalty_per_hour` requires `due_at`; duplicate
+  orders for the same product must agree on due-date presence and penalty
+  rate; both rates and `overtime_cost_per_hour` must be finite and
+  non-negative, and `max_overtime_minutes_per_day` non-negative. Unknown or
+  duplicate overtime resources are rejected. All commands share this input
+  validation, while `schedule`, `capacity`, and `validate` ignore the validated
+  due-date and overtime fields for scheduling behavior, so adding valid fields
+  changes no existing output.
 - An extension grants one resource up to its cap of extra minutes after its
   **last shift of each production date**, as a resource-specific overtime
   fragment — other resources sharing the shift pattern stay nominal.
@@ -369,15 +372,17 @@ optional due dates and overtime allowances:
   Deferred units have no completion inside the horizon; their quantity is
   reported separately. Orders without `due_at` carry no tardiness.
 - The analyzer compares the **baseline** (zero overtime) against the extended
-  plan found by a deterministic minute-wise search: every candidate extension
-  is evaluated by **re-running the exact scheduler**, never estimated. The
-  search minimizes total tardiness first and total late penalty second, stops
-  when no single minute improves the objective (or tardiness reaches zero),
-  removes unneeded minutes, and **verifies** that removing any remaining
-  granted minute worsens the outcome. The result is a verified coordinate-wise
-  minimum (`verified_minimal`), not a claim of global optimality; extensions
-  that would make the schedule infeasible (e.g. move the bottleneck to a
-  middle operation) are skipped.
+  plan found by a deterministic exact re-scheduling search: every candidate
+  extension is evaluated by **re-running the exact scheduler**, never
+  estimated. The search minimizes total tardiness first and total late penalty
+  second, granting single-minute steps first and falling back to multi-minute
+  and synchronized same-date multi-resource probes (refined to the minimum
+  effective step) when no single minute improves the objective, then removing
+  unneeded minutes and **verifying** that removing any remaining granted minute
+  worsens the outcome. The result is a verified coordinate-wise minimum
+  (`verified_minimal`), not a claim of global optimality; extensions that would
+  make the schedule infeasible (e.g. move the bottleneck to a middle operation)
+  are skipped, and non-finite monetary totals fail with `ArithmeticOverflow`.
 - The report gives baseline vs extended makespan, per-order completion and
   tardiness, overtime minutes/hours/cost per resource, `penalty_saved`, and
   `net_cost_delta = overtime cost − penalty saved` (negative saves money), in

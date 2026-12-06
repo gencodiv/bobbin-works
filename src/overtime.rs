@@ -221,7 +221,19 @@ fn scenario(resolved: &Resolved, output: &ScheduleOutput) -> Result<OvertimeScen
             _ => None,
         };
         let late_penalty = match (tardiness_seconds, due) {
-            (Some(t), Some(d)) => Some(t as f64 / 3600.0 * d.late_penalty_per_hour),
+            (Some(t), Some(d)) => {
+                let penalty = t as f64 / 3600.0 * d.late_penalty_per_hour;
+                if !penalty.is_finite() {
+                    return Err(BobbinError::new(
+                        ErrorCode::ArithmeticOverflow,
+                        format!(
+                            "late penalty for '{}' overflows finite monetary range",
+                            product
+                        ),
+                    ));
+                }
+                Some(penalty)
+            }
             _ => None,
         };
         if let Some(t) = tardiness_seconds {
@@ -234,6 +246,12 @@ fn scenario(resolved: &Resolved, output: &ScheduleOutput) -> Result<OvertimeScen
         }
         if let Some(p) = late_penalty {
             total_late_penalty += p;
+            if !total_late_penalty.is_finite() {
+                return Err(BobbinError::new(
+                    ErrorCode::ArithmeticOverflow,
+                    "total late penalty overflows finite monetary range",
+                ));
+            }
         }
         orders.push(OvertimeOrderReport {
             product: product.clone(),
@@ -271,16 +289,64 @@ fn scenario(resolved: &Resolved, output: &ScheduleOutput) -> Result<OvertimeScen
     })
 }
 
+/// Propagate arithmetic overflow errors while skipping infeasible schedules
+/// (such as a bottleneck moving to a middle operation under an extension).
+fn eval_candidate(
+    resolved: &Resolved,
+    cand: &BTreeMap<(String, NaiveDate), i64>,
+) -> Result<Option<OvertimeScenario>, BobbinError> {
+    match evaluate(resolved, cand) {
+        Ok(ev) => Ok(Some(ev)),
+        Err(e) if e.code == ErrorCode::ArithmeticOverflow => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Deterministic ascending probe steps up to `max_step`.
+fn probe_steps(min_step: i64, max_step: i64) -> Vec<i64> {
+    const LADDER: [i64; 9] = [1, 2, 5, 10, 15, 30, 60, 120, 240];
+    let mut steps: Vec<i64> = LADDER
+        .into_iter()
+        .filter(|&s| s >= min_step && s < max_step)
+        .collect();
+    if max_step >= min_step {
+        steps.push(max_step);
+    }
+    steps
+}
+
+/// Apply `step` minutes (clamped to each pair's remaining headroom) to every
+/// pair in `targets`, returning the new extension map and total minutes added.
+fn apply_step(
+    ext: &BTreeMap<(String, NaiveDate), i64>,
+    caps: &BTreeMap<(String, NaiveDate), i64>,
+    targets: &[(String, NaiveDate)],
+    step: i64,
+) -> (BTreeMap<(String, NaiveDate), i64>, i64) {
+    let mut cand = ext.clone();
+    let mut added = 0_i64;
+    for pair in targets {
+        let granted = ext.get(pair).copied().unwrap_or(0);
+        let headroom = caps[pair] - granted;
+        let delta = step.min(headroom);
+        if delta > 0 {
+            cand.insert(pair.clone(), granted + delta);
+            added += delta;
+        }
+    }
+    (cand, added)
+}
+
 /// Analyze overtime cost against late penalty for a resolved input.
 ///
 /// The baseline is the unmodified schedule. When it is already on time (or no
 /// resource declares an allowance), the extended plan equals the baseline at
-/// zero overtime cost. Otherwise the search grants one minute at a time to
-/// the (resource, production date) pair whose exact re-schedule most improves
-/// total tardiness (ties: lower penalty, then pair order), stops when no
-/// single minute improves the objective or tardiness reaches zero, removes
-/// any minute that does not worsen the objective, and verifies that every
-/// remaining granted minute is necessary.
+/// zero overtime cost. Otherwise the search grants minutes by deterministic
+/// exact re-scheduling: single-minute single-resource steps first, with
+/// multi-minute and synchronized same-date multi-resource plateau escapes when
+/// no single minute improves the objective (e.g. balanced multi-station lines
+/// or discrete unit thresholds), followed by a coordinate-wise reduction pass
+/// and an exact verification pass.
 pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
     let baseline = evaluate(resolved, &BTreeMap::new())?;
 
@@ -300,13 +366,18 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
         }
     }
     let pairs: Vec<(String, NaiveDate)> = caps.keys().cloned().collect();
+    let mut dates: Vec<NaiveDate> = pairs.iter().map(|(_, d)| *d).collect();
+    dates.sort();
+    dates.dedup();
 
     let mut ext: BTreeMap<(String, NaiveDate), i64> = BTreeMap::new();
     let mut current = baseline.clone();
     if current.total_tardiness_seconds > 0 && !pairs.is_empty() {
-        // Greedy ascent: each iteration grants exactly one minute, so the
-        // loop terminates after at most the summed per-day caps iterations.
+        // Greedy ascent: every accepted iteration strictly increases total
+        // granted minutes (bounded by the summed per-day caps) and strictly
+        // improves the objective, guaranteeing termination.
         loop {
+            // Stage 1: fast +1 minute single-resource coordinate step.
             let mut best: Option<(usize, OvertimeScenario)> = None;
             for (idx, pair) in pairs.iter().enumerate() {
                 let granted = ext.get(pair).copied().unwrap_or(0);
@@ -315,9 +386,7 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
                 }
                 let mut cand = ext.clone();
                 cand.insert(pair.clone(), granted + 1);
-                // An extension that makes the schedule infeasible (e.g. the
-                // bottleneck moves to a middle operation) is not a candidate.
-                let Ok(ev) = evaluate(resolved, &cand) else {
+                let Some(ev) = eval_candidate(resolved, &cand)? else {
                     continue;
                 };
                 if !better(&ev, &current) {
@@ -331,29 +400,155 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
                     best = Some((idx, ev));
                 }
             }
-            let Some((idx, ev)) = best else { break };
-            *ext.entry(pairs[idx].clone()).or_insert(0) += 1;
-            current = ev;
+            if let Some((idx, ev)) = best {
+                *ext.entry(pairs[idx].clone()).or_insert(0) += 1;
+                current = ev;
+                if current.total_tardiness_seconds == 0 {
+                    break;
+                }
+                continue;
+            }
+
+            // Stage 2: plateau escape when no +1 single-resource move improves
+            // the objective. Probes larger single-pair steps and synchronized
+            // same-date multi-resource steps (required when a balanced multi-
+            // station line must extend multiple stations together).
+            struct JumpCandidate {
+                targets: Vec<(String, NaiveDate)>,
+                step: i64,
+                added: i64,
+                multi: bool,
+                order_key: usize,
+                ev: OvertimeScenario,
+            }
+            let mut best_jump: Option<JumpCandidate> = None;
+            let mut consider_jump = |targets: Vec<(String, NaiveDate)>,
+                                     step: i64,
+                                     multi: bool,
+                                     order_key: usize|
+             -> Result<(), BobbinError> {
+                let (cand, added) = apply_step(&ext, &caps, &targets, step);
+                if added == 0 {
+                    return Ok(());
+                }
+                let Some(ev) = eval_candidate(resolved, &cand)? else {
+                    return Ok(());
+                };
+                if !better(&ev, &current) {
+                    return Ok(());
+                }
+                let take = match &best_jump {
+                    None => true,
+                    Some(b) => {
+                        better(&ev, &b.ev)
+                            || (!better(&b.ev, &ev)
+                                && (added, multi, order_key) < (b.added, b.multi, b.order_key))
+                    }
+                };
+                if take {
+                    best_jump = Some(JumpCandidate {
+                        targets,
+                        step,
+                        added,
+                        multi,
+                        order_key,
+                        ev,
+                    });
+                }
+                Ok(())
+            };
+
+            // (2a) Single-pair multi-minute jumps (step >= 2).
+            for (idx, pair) in pairs.iter().enumerate() {
+                let granted = ext.get(pair).copied().unwrap_or(0);
+                let headroom = caps[pair] - granted;
+                if headroom <= 1 {
+                    continue;
+                }
+                for step in probe_steps(2, headroom) {
+                    consider_jump(vec![pair.clone()], step, false, idx)?;
+                }
+            }
+
+            // (2b) Synchronized same-date multi-resource moves.
+            for (didx, &date) in dates.iter().enumerate() {
+                let active: Vec<(String, NaiveDate)> = pairs
+                    .iter()
+                    .filter(|p| p.1 == date && ext.get(*p).copied().unwrap_or(0) < caps[*p])
+                    .cloned()
+                    .collect();
+                if active.len() < 2 {
+                    continue;
+                }
+                let max_headroom = active
+                    .iter()
+                    .map(|p| caps[p] - ext.get(p).copied().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                for step in probe_steps(1, max_headroom) {
+                    consider_jump(active.clone(), step, true, didx)?;
+                }
+            }
+
+            let Some(mut jump) = best_jump else { break };
+
+            // Refine the chosen jump downward by binary search to the smallest
+            // step achieving the same (or better) objective, avoiding overshoot.
+            if jump.step > 1 {
+                let mut lo = 1_i64;
+                let mut hi = jump.step;
+                let mut best_cand = apply_step(&ext, &caps, &jump.targets, hi).0;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let (cand, added) = apply_step(&ext, &caps, &jump.targets, mid);
+                    if added > 0 {
+                        if let Some(ev) = eval_candidate(resolved, &cand)? {
+                            if !better(&jump.ev, &ev) {
+                                hi = mid;
+                                jump.ev = ev;
+                                best_cand = cand;
+                                continue;
+                            }
+                        }
+                    }
+                    lo = mid + 1;
+                }
+                ext = best_cand;
+                current = jump.ev;
+            } else {
+                let (cand, _) = apply_step(&ext, &caps, &jump.targets, jump.step);
+                ext = cand;
+                current = jump.ev;
+            }
+
             if current.total_tardiness_seconds == 0 {
                 break;
             }
         }
+
         // Reduction pass: drop any granted minute whose removal does not
-        // worsen the objective (a plateau the ascent stepped onto).
+        // worsen the objective (a plateau the ascent stepped onto). Uses
+        // coarse-to-fine decrements and finishes with exhaustive -1 checks.
         loop {
             let mut changed = false;
             for pair in pairs.iter().rev() {
-                let granted = ext.get(pair).copied().unwrap_or(0);
+                let mut granted = ext.get(pair).copied().unwrap_or(0);
                 if granted == 0 {
                     continue;
                 }
-                let mut cand = ext.clone();
-                cand.insert(pair.clone(), granted - 1);
-                if let Ok(ev) = evaluate(resolved, &cand) {
-                    if !better(&current, &ev) {
-                        ext = cand;
-                        current = ev;
-                        changed = true;
+                for step in [60_i64, 30, 15, 5, 1] {
+                    while granted >= step {
+                        let mut cand = ext.clone();
+                        cand.insert(pair.clone(), granted - step);
+                        match eval_candidate(resolved, &cand)? {
+                            Some(ev) if !better(&current, &ev) => {
+                                ext = cand;
+                                current = ev;
+                                granted -= step;
+                                changed = true;
+                            }
+                            _ => break,
+                        }
                     }
                 }
             }
@@ -373,7 +568,7 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
         }
         let mut cand = ext.clone();
         cand.insert(pair.clone(), granted - 1);
-        if let Ok(ev) = evaluate(resolved, &cand) {
+        if let Some(ev) = eval_candidate(resolved, &cand)? {
             if !better(&current, &ev) {
                 verified_minimal = false;
             }
@@ -401,8 +596,29 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
         let minutes: i64 = extensions.iter().map(|e| e.minutes).sum();
         let hours = minutes as f64 / 60.0;
         let cost = hours * ot.overtime_cost_per_hour;
-        total_overtime_minutes += minutes;
+        if !cost.is_finite() {
+            return Err(BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                format!(
+                    "overtime cost for '{}' overflows finite monetary range",
+                    ot.resource
+                ),
+            )
+            .resource(&ot.resource));
+        }
+        total_overtime_minutes = total_overtime_minutes.checked_add(minutes).ok_or_else(|| {
+            BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                "total overtime minutes overflow the supported range",
+            )
+        })?;
         total_overtime_cost += cost;
+        if !total_overtime_cost.is_finite() {
+            return Err(BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                "total overtime cost overflows finite monetary range",
+            ));
+        }
         overtime.push(OvertimeResourceCost {
             resource: ot.resource.clone(),
             extensions,
@@ -414,6 +630,13 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
     }
 
     let penalty_saved = baseline.total_late_penalty - current.total_late_penalty;
+    let net_cost_delta = total_overtime_cost - penalty_saved;
+    if !penalty_saved.is_finite() || !net_cost_delta.is_finite() {
+        return Err(BobbinError::new(
+            ErrorCode::ArithmeticOverflow,
+            "overtime monetary summary overflows finite f64 range",
+        ));
+    }
     Ok(OvertimePlan {
         site: resolved.site_name.clone(),
         zone: resolved.zone_name.clone(),
@@ -423,7 +646,7 @@ pub fn overtime_plan(resolved: &Resolved) -> Result<OvertimePlan, BobbinError> {
         total_overtime_minutes,
         total_overtime_cost,
         penalty_saved,
-        net_cost_delta: total_overtime_cost - penalty_saved,
+        net_cost_delta,
         verified_minimal,
     })
 }

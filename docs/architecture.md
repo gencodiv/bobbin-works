@@ -1028,16 +1028,20 @@ produce. Rejected: every reported number must be a scheduler consequence.
 
 Each candidate extension vector is evaluated by cloning the resolved model,
 appending the overtime fragments, and re-running `schedule`. The search is a
-deterministic greedy minute-wise coordinate ascent over (resource, production
-date) pairs: grant one minute to the pair whose exact evaluation most improves
-the objective (total tardiness seconds first, total late penalty second; ties
-break on pair order), stop when no single minute improves it or tardiness
-reaches zero, then a reduction pass drops minutes whose removal does not
-worsen the objective, and a verification pass re-schedules every `−1 minute`
-reduction. `verified_minimal` certifies the coordinate-wise minimum: removing
-any granted minute strictly worsens the objective or is infeasible. This is a
-verified local minimum, **not** a global optimum over all extension vectors;
-the claim is exactly as strong as the check.
+deterministic greedy ascent over `(resource, production date)` pairs: it tries
+single-minute single-resource steps first (minimizing total tardiness seconds
+first, total late penalty second; ties break on pair order), and when no single
+minute improves the objective it probes larger single-pair steps and
+synchronized same-date multi-resource steps (required when a balanced
+multi-station line must extend multiple stations together), refining any
+accepted jump by binary search to the smallest effective step. Once tardiness
+reaches zero or no probe improves the objective, a coordinate-wise reduction
+pass drops minutes whose removal does not worsen the objective, and a
+verification pass re-schedules every `−1 minute` reduction. `verified_minimal`
+certifies the coordinate-wise minimum: removing any granted minute strictly
+worsens the objective or is infeasible. This is a verified local minimum,
+**not** a global optimum over all extension vectors; the claim is exactly as
+strong as the check.
 
 ### Extension model: per-(resource, date) fragments (chosen)
 
@@ -1113,8 +1117,13 @@ Overtime:
 - The search terminates: each ascent iteration grants one minute (bounded by
   the summed caps); each reduction removes one. Deterministic tie-breaks make
   repeated runs byte-identical.
-- `due_at`, `late_penalty_per_hour`, and `overtime` are ignored by `schedule`,
-  `capacity`, and `validate`; adding them changes no existing output.
+- All commands share input validation for `due_at`, `late_penalty_per_hour`,
+  and `overtime` (so invalid syntax, non-existent local times, or conflicting
+  duplicate-order due dates fail uniformly), while `schedule`, `capacity`, and
+  `validate` ignore validated overtime/due-date fields for scheduling behavior
+  so adding valid fields changes no existing output.
+- Non-finite monetary products or sums (e.g. `1e308` hourly rates) fail with
+  `ArithmeticOverflow` rather than serializing `null`.
 
 ## 7. Failure handling
 

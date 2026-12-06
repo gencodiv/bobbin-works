@@ -457,3 +457,167 @@ fn cli_overtime_failure_paths_exit_1_with_typed_errors() {
         assert!(err.contains("number out of range"), "{name}: {err}");
     }
 }
+
+#[test]
+fn rejects_duplicate_orders_with_inconsistent_due_date_presence() {
+    let mut base: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string("examples/overtime_plan.json").unwrap())
+            .unwrap();
+    // Dated followed by undated for the same product.
+    base["orders"] = serde_json::json!([
+        {
+            "product": "A",
+            "quantity": 1,
+            "due_at": "2026-01-06T12:20:00",
+            "late_penalty_per_hour": 40.0
+        },
+        {
+            "product": "A",
+            "quantity": 14
+        }
+    ]);
+    let input: bobbin_works::model::ScheduleInput = serde_json::from_value(base.clone()).unwrap();
+    let err = bobbin_works::model::resolve(&input).unwrap_err();
+    assert_eq!(err.code, bobbin_works::error::ErrorCode::InvalidInput);
+
+    // Undated followed by dated for the same product.
+    base["orders"] = serde_json::json!([
+        { "product": "A", "quantity": 14 },
+        {
+            "product": "A",
+            "quantity": 1,
+            "due_at": "2026-01-06T12:20:00",
+            "late_penalty_per_hour": 40.0
+        }
+    ]);
+    let input: bobbin_works::model::ScheduleInput = serde_json::from_value(base).unwrap();
+    let err = bobbin_works::model::resolve(&input).unwrap_err();
+    assert_eq!(err.code, bobbin_works::error::ErrorCode::InvalidInput);
+}
+
+#[test]
+fn rejects_overflowing_monetary_rates_with_arithmetic_overflow() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string("examples/overtime_plan.json").unwrap())
+            .unwrap();
+    v["orders"][0]["late_penalty_per_hour"] = serde_json::json!(1e308);
+    let input: bobbin_works::model::ScheduleInput = serde_json::from_value(v.clone()).unwrap();
+    let resolved = bobbin_works::model::resolve(&input).unwrap();
+    let err = bobbin_works::overtime::overtime_plan(&resolved).unwrap_err();
+    assert_eq!(err.code, bobbin_works::error::ErrorCode::ArithmeticOverflow);
+
+    // Normal penalty rate, overflowing overtime cost rate.
+    v["orders"][0]["late_penalty_per_hour"] = serde_json::json!(40.0);
+    v["overtime"]["resources"][0]["overtime_cost_per_hour"] = serde_json::json!(1e308);
+    let input: bobbin_works::model::ScheduleInput = serde_json::from_value(v).unwrap();
+    let resolved = bobbin_works::model::resolve(&input).unwrap();
+    let err = bobbin_works::overtime::overtime_plan(&resolved).unwrap_err();
+    assert_eq!(err.code, bobbin_works::error::ErrorCode::ArithmeticOverflow);
+}
+
+#[test]
+fn balanced_two_station_line_grants_synchronized_overtime() {
+    // Two balanced stations (Sew 60 min, Finish 60 min) sharing one shift,
+    // qty 9, due Jan 5 18:00. Extending either station alone cannot reduce
+    // tardiness; synchronized overtime on both stations rescues unit 9.
+    let v = serde_json::json!({
+        "site": { "name": "Balanced", "zone": "UTC" },
+        "production_dates": ["2026-01-05", "2026-01-06"],
+        "shifts": [
+            { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Sew", "Finish"] }
+        ],
+        "resources": ["Sew", "Finish"],
+        "products": [
+            {
+                "name": "A",
+                "route": [
+                    { "resource": "Sew", "minutes": 60 },
+                    { "resource": "Finish", "minutes": 60 }
+                ]
+            }
+        ],
+        "orders": [
+            {
+                "product": "A",
+                "quantity": 9,
+                "due_at": "2026-01-05T18:00:00",
+                "late_penalty_per_hour": 100.0
+            }
+        ],
+        "sequence": ["A"],
+        "overtime": {
+            "resources": [
+                { "resource": "Sew", "max_overtime_minutes_per_day": 120, "overtime_cost_per_hour": 10.0 },
+                { "resource": "Finish", "max_overtime_minutes_per_day": 120, "overtime_cost_per_hour": 10.0 }
+            ]
+        }
+    });
+    let input: bobbin_works::model::ScheduleInput = serde_json::from_value(v).unwrap();
+    let resolved = bobbin_works::model::resolve(&input).unwrap();
+    let plan = bobbin_works::overtime::overtime_plan(&resolved).unwrap();
+    assert_eq!(plan.baseline.total_tardiness_seconds, 57_600);
+    assert!(
+        plan.extended.total_tardiness_seconds < plan.baseline.total_tardiness_seconds,
+        "expected synchronized overtime to reduce tardiness, got {} -> {}",
+        plan.baseline.total_tardiness_seconds,
+        plan.extended.total_tardiness_seconds
+    );
+    assert!(plan.total_overtime_minutes > 0);
+    assert!(plan.net_cost_delta < 0.0);
+    assert!(plan.verified_minimal);
+}
+
+#[test]
+fn overtime_on_shared_shift_leaves_other_resources_nominal() {
+    // Only Finish has overtime allowance on a shift shared with Sew.
+    // Sew can still release at most 8 units on day 1 (480 / 60 = 8);
+    // the 9th unit must stay on day 2 despite Finish working 120 min overtime.
+    let v = serde_json::json!({
+        "site": { "name": "Shared", "zone": "UTC" },
+        "production_dates": ["2026-01-05", "2026-01-06"],
+        "shifts": [
+            { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Sew", "Finish"] }
+        ],
+        "resources": ["Sew", "Finish"],
+        "products": [
+            {
+                "name": "A",
+                "route": [
+                    { "resource": "Sew", "minutes": 60 },
+                    { "resource": "Finish", "minutes": 60 }
+                ]
+            }
+        ],
+        "orders": [
+            {
+                "product": "A",
+                "quantity": 9,
+                "due_at": "2026-01-05T17:00:00",
+                "late_penalty_per_hour": 100.0
+            }
+        ],
+        "sequence": ["A"],
+        "overtime": {
+            "resources": [
+                { "resource": "Finish", "max_overtime_minutes_per_day": 120, "overtime_cost_per_hour": 10.0 }
+            ]
+        }
+    });
+    let input: bobbin_works::model::ScheduleInput = serde_json::from_value(v).unwrap();
+    let resolved = bobbin_works::model::resolve(&input).unwrap();
+    let plan = bobbin_works::overtime::overtime_plan(&resolved).unwrap();
+    // Because Sew is NOT extended, unit 9 still finishes on Jan 6 at 10:00 (or 09:00),
+    // never on Jan 5; Finish alone cannot pull Sew's 9th unit onto Jan 5.
+    let finish_ot = plan
+        .overtime
+        .iter()
+        .find(|r| r.resource == "Finish")
+        .unwrap();
+    let comp = plan.extended.orders[0].completion.unwrap();
+    assert_eq!(
+        comp.date_naive(),
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 6).unwrap(),
+        "Finish overtime leaked onto Sew: completion={comp}, finish_ot={finish_ot:?}"
+    );
+    assert!(plan.verified_minimal);
+}

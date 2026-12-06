@@ -698,7 +698,8 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
                 ));
             }
         }
-        if seen_order_products.contains(&o.product) {
+        let already_seen = seen_order_products.contains(&o.product);
+        if already_seen {
             let previous = transfer_batches.get(&o.product).copied();
             if previous != o.transfer_batch_size {
                 return Err(BobbinError::new(
@@ -745,30 +746,37 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
                 ));
             }
         }
-        if let Some(d) = &o.due_at {
+        let resolved_due = if let Some(d) = &o.due_at {
             let due_local = parse_local_datetime(d)?;
             let due_at = resolve_required(&zone, due_local, Fold::First, &input.site.zone)?;
             let rate = o.late_penalty_per_hour.unwrap_or(0.0);
-            match due.entry(o.product.clone()) {
-                std::collections::btree_map::Entry::Occupied(e)
-                    if e.get().due_at != due_at || e.get().late_penalty_per_hour != rate =>
-                {
-                    return Err(BobbinError::new(
-                        ErrorCode::InvalidInput,
-                        format!(
-                            "orders for '{}' declare conflicting due_at or late_penalty_per_hour",
-                            o.product
-                        ),
-                    ));
+            Some(ResolvedDue {
+                due_at,
+                late_penalty_per_hour: rate,
+            })
+        } else {
+            None
+        };
+        if already_seen {
+            let same_due = match (due.get(&o.product), &resolved_due) {
+                (None, None) => true,
+                (Some(prev), Some(curr)) => {
+                    prev.due_at == curr.due_at
+                        && prev.late_penalty_per_hour == curr.late_penalty_per_hour
                 }
-                std::collections::btree_map::Entry::Occupied(_) => {}
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(ResolvedDue {
-                        due_at,
-                        late_penalty_per_hour: rate,
-                    });
-                }
+                _ => false,
+            };
+            if !same_due {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "orders for '{}' declare conflicting due_at or late_penalty_per_hour",
+                        o.product
+                    ),
+                ));
             }
+        } else if let Some(rd) = resolved_due {
+            due.insert(o.product.clone(), rd);
         }
         let quantity = orders.entry(o.product.clone()).or_insert(0);
         *quantity = quantity.checked_add(o.quantity).ok_or_else(|| {

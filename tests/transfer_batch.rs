@@ -559,3 +559,28 @@ fn cli_rejects_invalid_transfer_batch() {
         }
     }
 }
+
+#[test]
+fn single_step_route_with_bundles_has_zero_wip_and_lead_time() {
+    let v = serde_json::json!({
+        "site": { "name": "Line", "zone": "UTC" },
+        "production_dates": ["2026-01-05"],
+        "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00",
+                      "resources": ["Sew"] } ],
+        "resources": ["Sew"],
+        "products": [
+            { "name": "Tee", "route": [ { "resource": "Sew", "minutes": 10 } ] }
+        ],
+        "orders": [
+            { "product": "Tee", "quantity": 6, "transfer_batch_size": 2 }
+        ],
+        "sequence": ["Tee"]
+    });
+    let out = schedule(&resolve_value(v)).unwrap();
+    let flow = out.flow.expect("flow summary present");
+    assert_eq!(flow.peak_wip_units, 0);
+    assert_eq!(flow.average_lead_time_seconds, 0.0);
+    assert_eq!(flow.makespan_seconds, 3600);
+    assert_eq!(flow.products[0].peak_wip_units, 0);
+    assert_eq!(flow.products[0].total_lead_time_seconds, 0);
+}
