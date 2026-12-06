@@ -1,0 +1,11 @@
+{
+  "site": { "name": "Sewing Line", "zone": "UTC" },
+  "production_dates": ["2026-01-05"],
+  "shifts": [ { "name": "DAY", "start": "08:00", "end": "16:00", "resources": ["Sew", "Finish"] } ],
+  "resources": ["Sew", "Finish"],
+  "products": [
+    { "name": "Tee", "route": [ { "resource": "Sew", "minutes": 10 }, { "resource": "Finish", "minutes": 5 } ] }
+  ],
+  "orders": [ { "product": "Tee", "quantity": 6, "transfer_batch_size": 2 } ],
+  "sequence": ["Tee"]
+}

@@ -267,7 +267,11 @@ pub fn human(output: &ScheduleOutput) -> String {
         s.push('\n');
     }
 
-    s.push_str("Downstream (unit transfer)\n");
+    if output.flow.is_some() {
+        s.push_str("Downstream (unit / bundle transfer)\n");
+    } else {
+        s.push_str("Downstream (unit transfer)\n");
+    }
     for t in &output.downstream {
         // Scheduled minutes come from the capacity table, the same value the
         // JSON report carries: working time without pauses. Summing elapsed
@@ -317,6 +321,25 @@ pub fn human(output: &ScheduleOutput) -> String {
             ));
         }
         s.push('\n');
+    }
+
+    // Progressive-bundle flow (only when an order declares a transfer batch).
+    if let Some(flow) = &output.flow {
+        s.push_str("Progressive bundle flow\n");
+        for p in &flow.products {
+            s.push_str(&format!(
+                "  {:12} batch {:>3}  {:>4} units  peak WIP {:>4}  avg lead {:>9.1} s\n",
+                p.product,
+                p.transfer_batch_size,
+                p.units,
+                p.peak_wip_units,
+                p.average_lead_time_seconds
+            ));
+        }
+        s.push_str(&format!(
+            "  Peak WIP: {} units   Average lead time: {:.1} s   Makespan: {} s\n\n",
+            flow.peak_wip_units, flow.average_lead_time_seconds, flow.makespan_seconds
+        ));
     }
 
     s.push_str(&format!("Time buffer: {} min\n", output.buffer_minutes));
@@ -438,4 +461,108 @@ pub fn balance_human(output: &crate::balance::BalanceOutput) -> String {
 /// Render the machine-readable JSON line-balance report.
 pub fn balance_json(output: &crate::balance::BalanceOutput) -> String {
     serde_json::to_string_pretty(output).expect("serialization cannot fail for owned data")
+}
+
+fn hms(seconds: i64) -> String {
+    format!(
+        "{}h {:02}m {:02}s",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60
+    )
+}
+
+fn overtime_scenario_lines(
+    zone: &Tz,
+    scenario: &crate::overtime::OvertimeScenario,
+    s: &mut String,
+) {
+    s.push_str(&format!("  Makespan: {} s\n", scenario.makespan_seconds));
+    for o in &scenario.orders {
+        let due = o
+            .due_at
+            .map(|t| local(zone, t))
+            .unwrap_or_else(|| "-".to_string());
+        let completion = o
+            .completion
+            .map(|t| local(zone, t))
+            .unwrap_or_else(|| "-".to_string());
+        let tardiness = o
+            .tardiness_seconds
+            .map(hms)
+            .unwrap_or_else(|| "-".to_string());
+        let penalty = o
+            .late_penalty
+            .map(|p| format!("{:.2}", p))
+            .unwrap_or_else(|| "-".to_string());
+        let deferred = if o.deferred_quantity > 0 {
+            format!("  ({} deferred)", o.deferred_quantity)
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "  {:12} due {}  completion {}  tardiness {}  penalty {}{}\n",
+            o.product, due, completion, tardiness, penalty, deferred
+        ));
+    }
+    s.push_str(&format!(
+        "  Total tardiness: {} s   Total late penalty: {:.2}\n",
+        scenario.total_tardiness_seconds, scenario.total_late_penalty
+    ));
+}
+
+/// Render a human-readable overtime plan.
+pub fn overtime_human(plan: &crate::overtime::OvertimePlan) -> String {
+    let zone = zone_of_schedule(&plan.zone);
+    let mut s = String::new();
+    s.push_str("Bobbin Works overtime plan\n");
+    s.push_str(&format!("Site: {} ({})\n\n", plan.site, plan.zone));
+
+    s.push_str("Baseline (zero overtime)\n");
+    overtime_scenario_lines(&zone, &plan.baseline, &mut s);
+    s.push('\n');
+
+    s.push_str("Extended plan\n");
+    let any_extension = plan.overtime.iter().any(|r| !r.extensions.is_empty());
+    if any_extension {
+        s.push_str("  Overtime extensions (last shift of the date)\n");
+        for r in &plan.overtime {
+            for e in &r.extensions {
+                s.push_str(&format!(
+                    "    {:12} {}  +{} min\n",
+                    e.resource, e.production_date, e.minutes
+                ));
+            }
+        }
+    } else {
+        s.push_str("  Overtime extensions: none\n");
+    }
+    overtime_scenario_lines(&zone, &plan.extended, &mut s);
+    s.push('\n');
+
+    s.push_str(&format!(
+        "Overtime: {} min ({:.2} h)   Overtime cost: {:.2}\n",
+        plan.total_overtime_minutes,
+        plan.total_overtime_minutes as f64 / 60.0,
+        plan.total_overtime_cost
+    ));
+    s.push_str(&format!("Penalty saved: {:.2}\n", plan.penalty_saved));
+    s.push_str(&format!(
+        "Net cost delta: {:.2} (overtime cost minus penalty saved)\n",
+        plan.net_cost_delta
+    ));
+    s.push_str(&format!(
+        "Verified coordinate-wise minimal: {}\n",
+        if plan.verified_minimal { "yes" } else { "no" }
+    ));
+    s
+}
+
+fn zone_of_schedule(zone: &str) -> Tz {
+    zone.parse().unwrap_or(chrono_tz::UTC)
+}
+
+/// Render the machine-readable JSON overtime plan.
+pub fn overtime_json(plan: &crate::overtime::OvertimePlan) -> String {
+    serde_json::to_string_pretty(plan).expect("serialization cannot fail for owned data")
 }

@@ -931,3 +931,309 @@ value.
 - ADR-001 and ADR-002 (this file) for the interval timeline, exact-second
   accounting, RPW balancing, and boundary-validation discipline these features
   extend.
+
+---
+
+# Bobbin Works ADR-004: Progressive Transfer Bundles and Overtime Cost vs Late-Penalty Analysis
+
+Status: accepted (Wave 3, v0.3.0). Extends ADR-001/002/003; all additions are
+optional and backward compatible.
+
+## 1. Goal and problem
+
+Two planner questions remain after Wave 2:
+
+1. **How does work move between stations?** The v1 timeline transfers units
+   one at a time. A garment sewing line using the progressive bundle system
+   (PBS) passes whole bundles of `B` garments downstream as soon as the bundle
+   is complete at the upstream station. The model must capture the resulting
+   makespan reduction and report the exact work-in-process (WIP) and lead-time
+   consequences, without changing any legacy input's output.
+2. **Is overtime worth it?** When an order is late, a planner can extend a
+   resource's shift (at an hourly overtime cost) or pay the order's late
+   penalty. The tool must compare both options with exact, verified numbers —
+   not estimates — and say how much overtime is actually needed.
+
+## 2. Grounding
+
+- The progressive bundle system is the classic apparel-line material-handling
+  model: an operator completes a bundle of `B` garments, the bundle moves to
+  the next station's queue, and stations work bundles independently. WIP
+  between stations is the bundle queue plus the bundles in work; lead time is
+  release-to-completion elapsed time, including queueing.
+- Goldratt & Cox, _The Goal_ (already grounded in ADR-001): the drum stays the
+  capacity-constraint resource; transfer batching is a rope/downstream policy
+  choice, not a change to the drum's constraint.
+- ADR-001/002/003 (this file): half-open intervals, exact-second accounting,
+  boundary validation, and the byte-identical-when-absent feature discipline.
+
+## 3. Transfer-bundle design options
+
+### Option A: the drum schedules whole bundles (rejected)
+
+Running the drum itself in bundle operations would change drum timelines,
+rope-release granularity, and buffer colors for batch orders, and would defer
+partial bundles atomically. It also breaks the per-unit learning-curve day
+semantics of ADR-003 on the drum. Rejected: the constraint's schedule should
+not depend on a downstream transfer policy.
+
+### Option B: per-unit drum, bundle downstream operations (chosen)
+
+The drum keeps sewing unit by unit (its output is unchanged for every input).
+Downstream, consecutive units of a style group into transfer batches of `B`
+units (the final batch carries the remainder). A batch is **one operation** on
+each subsequent route step: it starts when its last unit has finished upstream
+and the resource is free, and consumes the sum of its units' seconds through
+the same interval engine. This is the PBS hand-off exactly, keeps precedence
+and zero overlap by construction, and reduces to the legacy unit-transfer
+path when `B` is absent (or 1).
+
+### Batch size on the order (chosen) vs on the product
+
+Quantity lives on the order; the transfer policy is a property of how much is
+ordered and how the line is run, not of the style. Duplicate orders of one
+style merge quantities, so they must agree on the batch (both declare the same
+size, or both omit it); a conflict is rejected.
+
+### WIP interval: `[drum finish, final completion)` (chosen)
+
+A unit enters WIP when it leaves the drum — even while it waits inside an
+unfinished bundle — and leaves WIP when its bundle's last route operation
+ends. The alternative (`[bundle transfer, completion)`) would hide the
+bundle-formation queue, which is real WIP on a sewing line. Intervals are
+half-open, so a unit completing exactly when another is released is never
+counted twice; the peak is an exact event sweep (completions before releases
+at equal instants), not a sampled maximum. Single-step routes have zero-width
+WIP intervals and zero lead time. Deferred units never enter the flow.
+
+### Learning curves: one ramp day per bundle (chosen)
+
+A bundle is one operation with one start instant, so every unit in it consumes
+the ramp day of that start (ADR-003's per-resource, per-style day counter,
+advanced once per bundle operation). Per-unit days inside a bundle would
+require splitting the operation, contradicting the bundle-as-one-operation
+model. The ramp report sums `B × nominal` and the bundle's effective seconds,
+so `ramp_loss_seconds` stays exact.
+
+## 4. Overtime design options
+
+### Option A: closed-form tardiness arithmetic (rejected)
+
+Estimating completion shifts from added minutes ignores bottleneck switching
+(an extension can move the CCR), deferral decisions, overnight pauses, and
+tails. Any estimate could report a plan the scheduler does not actually
+produce. Rejected: every reported number must be a scheduler consequence.
+
+### Option B: exact re-scheduling search (chosen)
+
+Each candidate extension vector is evaluated by cloning the resolved model,
+appending the overtime fragments, and re-running `schedule`. The search is a
+deterministic greedy ascent over `(resource, production date)` pairs: it tries
+single-minute single-resource steps first (minimizing total tardiness seconds
+first, total late penalty second; ties break on pair order), and when no single
+minute improves the objective it probes larger single-pair steps and
+synchronized same-date multi-resource steps (required when a balanced
+multi-station line must extend multiple stations together), heuristically
+narrowing any accepted jump by binary halving (which avoids gross overshoot
+without claiming the earliest effective step when deferred-unit releases make
+tardiness non-monotone). Once tardiness reaches zero or no probe improves the
+objective, a coordinate-wise reduction pass drops minutes whose removal does
+not worsen the objective, and a verification pass re-schedules every `−1
+minute` reduction. `verified_minimal` certifies the coordinate-wise minimum:
+removing any granted minute strictly worsens the objective or is infeasible.
+This is a verified local minimum, **not** a global optimum over all extension
+vectors; the claim is exactly as strong as the check.
+
+### Extension model: per-(resource, date) fragments (chosen)
+
+A shift instance can cover several resources, so widening the shared instance
+would leak one resource's overtime into another's calendar (observed in
+testing). Instead each grant appends a resource-specific overtime fragment
+`[last shift end, last shift end + e)` for that production date; other
+resources stay nominal. The per-day cap bounds each pair independently, so the
+search grants minutes only where they help — a date whose work already fits is
+never extended. Alternatives rejected: a uniform all-dates extension (charges
+unused days) and widening shared instances (incorrect).
+
+### Objective: tardiness first, cost reported (chosen)
+
+The deliverable is the minimal extension that eliminates or reduces
+tardiness; money decides afterwards. The search therefore minimizes tardiness
+(penalty as tie-break), and the report computes overtime cost, penalty saved,
+and `net_cost_delta = cost − saved` so the planner can reject a plan that is
+technically effective but economically negative.
+
+### Tardiness on released completions (chosen)
+
+An order's completion is its last released unit's final operation end (tails
+included). Deferred units have no completion instant inside the horizon;
+imputing one (horizon end, next date, …) would fabricate a number. Their
+quantity is reported beside the tardiness instead. Orders without `due_at`
+carry no tardiness.
+
+## 5. Decision
+
+Bobbin Works models progressive bundle flow as per-unit drum plus bundle
+downstream operations (Option B) with an exact half-open WIP/lead-time flow
+summary, and analyzes overtime by deterministic exact re-scheduling search
+(Option B) with per-(resource, date) overtime fragments and a verified
+coordinate-wise minimality check. Both features are additive: absent fields
+leave every Wave 1/2 input and output byte-identical.
+
+## 6. Invariants
+
+Transfer bundles:
+
+- A bundle operation on step `k` starts at
+  `max(resource cursor, bundle's step k−1 completion)`; for step 2 the
+  upstream completion is the drum finish of the bundle's **last** unit.
+  Operations and setups on one resource are pairwise half-open disjoint
+  (zero overlap), including across styles and transfer policies.
+- Conservation: for every style and every route step, the sum of `units` over
+  its operations equals its released quantity; released + deferred = ordered.
+- A bundle's seconds equal the sum of its units' seconds: `B × unit_min × 60`
+  nominally, `B × ceil(base_seconds × 1e6 / micro_d)` with a curve (one ramp
+  day per bundle). i128 intermediates; overflow is `ArithmeticOverflow`.
+- WIP: unit `u` occupies `[drum_finish(u), final_completion(bundle(u)))`;
+  `peak_wip_units` is the exact maximum of the count over the timeline
+  (event sweep, completions before releases at equal instants);
+  `lead_time(u) = completion − release >= 0`; averages divide the exact
+  second totals; `makespan_seconds` spans first drum start to last completion.
+- `flow` is present iff at least one order declares `transfer_batch_size`;
+  `units` is serialized iff `> 1`. With no batches the JSON, human report,
+  and SVG are byte-identical to Wave 2.
+
+Overtime:
+
+- Every scenario number (makespan, completion, tardiness, penalty) is computed
+  from a real `schedule` run on the extended model; nothing is estimated.
+- An extension fragment covers exactly one resource and one production date,
+  starts at that resource's last nominal shift end of the date, and respects
+  the per-day cap. Other resources' availability is unchanged.
+- `tardiness = max(0, completion − due_at)` in exact seconds;
+  `penalty = tardiness / 3600 × rate`; `overtime_cost = minutes / 60 × rate`;
+  `penalty_saved = baseline − extended`; `net_cost_delta = cost − saved`.
+- `verified_minimal` is true iff for every granted pair, the exact `−1 minute`
+  re-schedule strictly worsens `(total_tardiness, total_penalty)` or fails.
+- The search terminates: each accepted ascent iteration adds at least one minute
+  (bounded by the summed caps); each accepted reduction step removes at least
+  one minute. Deterministic tie-breaks make repeated runs byte-identical.
+- All commands share input validation for `due_at`, `late_penalty_per_hour`,
+  and `overtime` (so invalid syntax, non-existent local times, or conflicting
+  duplicate-order due dates fail uniformly), while `schedule`, `capacity`, and
+  `validate` ignore validated overtime/due-date fields for scheduling behavior
+  so adding valid fields changes no existing output.
+- Non-finite monetary products or sums (e.g. `1e308` hourly rates) fail with
+  `ArithmeticOverflow` rather than serializing `null`.
+
+## 7. Failure handling
+
+Validation lives at the boundary (reused codes):
+
+- `InvalidInput`: `transfer_batch_size` 0 or above the order quantity;
+  conflicting batches or due dates on duplicate orders; a negative or
+  non-finite `late_penalty_per_hour` / `overtime_cost_per_hour`; a negative
+  `max_overtime_minutes_per_day`; unknown or duplicate overtime resources; a
+  penalty without `due_at`; a malformed `due_at`.
+- `NonexistentLocalTime`: a `due_at` inside a spring-forward gap.
+- `ArithmeticOverflow`: a bundle run time, lead-time total, tardiness total,
+  or overtime extension beyond the supported range.
+- A JSON float literal that overflows `f64` (e.g. `1e999`) is rejected by the
+  parser before resolution, as in ADR-002/003; non-finite values built through
+  the Rust API are rejected by the `is_finite` boundary checks.
+- An extension whose re-schedule is infeasible (e.g. `UnsupportedTimeline`
+  after a bottleneck move) is skipped by the search, never reported as a plan.
+
+## 8. Compatibility
+
+- `Order.transfer_batch_size`, `Order.due_at`, `Order.late_penalty_per_hour`,
+  and `ScheduleInput.overtime` are optional (`#[serde(default)]`); `Order`
+  keeps `deny_unknown_fields`. Absent → byte-identical Wave 2 behavior.
+- `OperationRecord` gains only the skipped-when-one `units` field;
+  `ScheduleOutput` gains only the skipped-when-none `flow` field. Legacy JSON,
+  human reports, and SVG output are unchanged (asserted by
+  `tests/transfer_batch.rs` against `berlin.json`, `changeover.json`, and
+  `learning_curve.json`, and by the unchanged Wave 1/2 suites).
+- `overtime` is a new subcommand; existing subcommands are untouched.
+- No dependency, license, or MSRV change.
+
+## 9. Worked acceptance examples
+
+### 9.1 Bundles of two (`examples/transfer_batch.json`)
+
+Site UTC, DAY 08:00–16:00 on 2026-01-05, Tee: Sew 10 min → Finish 5 min,
+quantity 6, `transfer_batch_size` 2. Drum unit `k` runs
+`[08:00 + 10(k−1), 08:00 + 10k)`.
+
+| Bundle | Units | Released | Finish | WIP intervals |
+| --- | --- | --- | --- | --- |
+| b1 | 1–2 | 08:20 | 08:20–08:30 | u1 [08:10,08:30), u2 [08:20,08:30) |
+| b2 | 3–4 | 08:40 | 08:40–08:50 | u3 [08:30,08:50), u4 [08:40,08:50) |
+| b3 | 5–6 | 09:00 | 09:00–09:10 | u5 [08:50,09:10), u6 [09:00,09:10) |
+
+Peak WIP **2**; lead times 20/10/20/10/20/10 min → total **5400 s**, average
+**900 s**; makespan **4200 s**. Full-lot transfer (`B = 6`): one Finish
+operation 09:00–09:30, makespan **5400 s**, peak WIP **6**, lead total
+**19800 s**. Unit transfer: last Finish end 09:05 (65 min). So
+unit (65) < B=2 (70) < full lot (90) minutes.
+`tests/transfer_batch.rs::hand_traced_two_unit_bundles` and
+`smaller_batches_reduce_makespan_vs_full_lot` assert every instant.
+
+### 9.2 Overtime worked example (`examples/overtime_plan.json`)
+
+Site UTC, DAY 08:00–16:00 on 2026-01-05/06. A: Sew 20 min → Finish 60 min,
+quantity 15, due Jan 6 12:20, penalty 40/h. Finish allowance: 120 min/day at
+15/h. No bottleneck (Sew 300 < 960, Finish 900 < 960 available); drum Sew.
+
+Baseline: all 15 units release Jan 5 (drum 08:00–13:00). Finish runs from
+08:20; unit 8 splits 15:20–16:00 + Jan 6 08:00–08:20; units 9–15 follow on
+Jan 6, last end **15:20**. Tardiness 3 h = **10800 s**, penalty **120.00**,
+makespan **112800 s**.
+
+Search: each Jan 5 Finish minute pulls the Jan 6 chain one minute earlier;
+Jan 6 minutes never help (work ends inside the nominal shift). At the 120-min
+cap: unit 10 splits 17:20–18:00 + Jan 6 08:00–08:20, last end **13:20**,
+tardiness **3600 s**, penalty **40.00**, makespan **105600 s**. Verification:
+119 minutes gives completion 13:21 (worse); Jan 6 stays ungranted.
+
+Overtime 120 min = 2 h × 15 = **30.00**; penalty saved **80.00**;
+`net_cost_delta` **−50.00**; `verified_minimal` true.
+`tests/overtime.rs::hand_traced_worked_example` asserts every value.
+
+### 9.3 Bundles plus overtime: stop at zero tardiness
+
+The 9.2 input with `transfer_batch_size` 5 and due Jan 6 15:40. Bundles
+(300 min each): b1 09:40–14:40; b2 splits 14:40–16:00 + Jan 6 08:00–11:40;
+b3 runs Jan 6 11:40–16:00 plus a 40-min tail to **16:40** (60 min tardy,
+penalty 40.00). 60 Jan 5 overtime minutes make b3 end Jan 6 **15:40** exactly
+on time, so the search stops at **60 of the 120** capped minutes: cost 15.00,
+saved 40.00, net **−25.00**.
+`tests/overtime.rs::search_stops_at_zero_tardiness_before_the_cap` asserts it.
+
+## 10. Tradeoffs accepted
+
+- The overtime search is a verified coordinate-wise minimum, not a global
+  optimum; a globally cheaper combination of extensions can exist. The
+  guarantee is stated exactly and checked exactly, which a heuristic estimate
+  could not offer.
+- Search cost is `O(summed caps × pairs)` exact re-schedules; acceptable for
+  plant-sized horizons, and the natural bound (one minute per iteration)
+  guarantees termination. Pathological caps make it slow, never wrong.
+- Granted minutes are paid even if work does not fill them (the shift was
+  extended); the honest cost is reported rather than an idealized utilization-
+  based cost.
+- Bundle learning-curve days advance per bundle operation, not per unit; a
+  style run in large bundles ramps its day counter more slowly downstream.
+  This is the documented consequence of one-operation-one-start-day.
+- Tardiness ignores deferred units (no completion instant exists); the
+  deferred quantity is reported beside it so the planner sees the gap.
+
+## 11. Sources read this session
+
+- ADR-001, ADR-002, ADR-003 (this file): interval timeline, exact-second
+  accounting, changeover and learning-curve semantics, boundary validation,
+  and the byte-identical-when-absent discipline these features extend.
+- Goldratt & Cox, _The Goal_ (grounded in ADR-001): drum-buffer-rope and the
+  constraint definition the transfer policy must not disturb.
+- The progressive bundle system as standard apparel-manufacturing practice
+  (bundle hand-off, inter-station bundle queues, WIP and lead-time accounting).

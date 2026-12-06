@@ -118,6 +118,7 @@ bobbin-works materialize --zone Europe/Berlin --date 2026-03-28 --start 22:00 --
 bobbin-works schedule    -i FILE [-f human|json] [--svg FILE]   Full schedule and report
 bobbin-works capacity    -i FILE [-f human|json]   Capacity and bottleneck only
 bobbin-works validate    -i FILE                   Validate; exit 0 when valid
+bobbin-works overtime    -i FILE [-f human|json]   Overtime cost vs late penalties
 bobbin-works balance     -i FILE [-f human|json]   Balance a sewing line (RPW)
 bobbin-works materialize --zone Z --date D --start S --end E   Materialize one shift
 ```
@@ -279,6 +280,134 @@ Tee (base 8 min, profile `[0.6, 0.8, 1.0]`) runs 36 units on day 1 (800 s each),
 day 1 (960 s) for 26 units, then 4 at 480 s. Hand-derived ramp loss: Tee
 `60480 − 43200 = 17280 s`, Polo `26880 − 14400 = 12480 s`. See ADR-003 section 9
 for the full day-by-day table.
+
+### Progressive transfer bundles (optional)
+
+A garment sewing line rarely waits for the whole lot before passing work
+downstream: operators finish a **bundle** of garments and hand it to the next
+station while the upstream station keeps sewing. Add `transfer_batch_size` to
+an order to model this progressive bundle flow:
+
+```json
+"orders": [ { "product": "Tee", "quantity": 6, "transfer_batch_size": 2 } ]
+```
+
+- `transfer_batch_size` must be `>= 1` and `<= quantity`; `0`, a value above
+  the quantity, and conflicting values on duplicate orders of the same style
+  are rejected with `InvalidInput`.
+- The drum keeps sewing **unit by unit** (its timeline, rope release, and
+  buffer colors are unchanged). A downstream operation moves a whole bundle:
+  it starts as soon as the bundle's **last** unit finishes at the upstream
+  station (and the resource is free), and consumes `B × step time` as one
+  operation, exact to the second through the same interval engine. The final
+  bundle carries the remainder (`quantity mod B`) and may be shorter.
+- A bundle operation reports `unit` (its lowest unit index) and `units` (its
+  size). Unit-transfer operations always carry one unit and **omit** `units`,
+  so legacy JSON is byte-identical.
+- Changeovers fire on style switches exactly as before (a bundle is one
+  product run). With a learning curve, every unit of a bundle consumes the
+  ramp day of the **bundle's start instant** — one operation, one start day —
+  and the ramp report sums the bundle's nominal and effective seconds.
+- Bundles pause across downtime and shift boundaries like any work; work
+  beyond the horizon receives the same labeled tail. Precedence is preserved:
+  a bundle's step `k` starts no earlier than its step `k−1` end, and a
+  resource never runs two operations at once.
+- A `flow` summary reports, per style: the batch size, released units, exact
+  `peak_wip_units`, and total/average lead time; and overall peak WIP, average
+  lead time, and makespan (first drum start → last completion). A unit is in
+  WIP over the half-open interval `[its drum finish, its bundle's final
+  completion)` — waiting inside an unfinished bundle counts as WIP. Deferred
+  units never enter the flow. The block is omitted when no order declares a
+  batch.
+
+When `transfer_batch_size` is omitted the schedule is byte-identical to a
+schedule without the feature. Run the worked example
+(`examples/transfer_batch.json`): Tee, Sew 10 min → Finish 5 min, quantity 6,
+bundles of 2, one DAY 08:00–16:00 (UTC):
+
+| Bundle | Units | Released (drum) | Finish window |
+| --- | --- | --- | --- |
+| b1 | 1–2 | 08:20 | 08:20–08:30 |
+| b2 | 3–4 | 08:40 | 08:40–08:50 |
+| b3 | 5–6 | 09:00 | 09:00–09:10 |
+
+Hand-derived: makespan **4200 s** (08:00 → 09:10) vs **5400 s** for full-lot
+transfer (`B = 6`, Finish 09:00–09:30); peak WIP **2** units; lead times
+20/10/20/10/20/10 min → total **5400 s**, average **900 s**. See ADR-004 for
+the design options and invariants.
+
+## Overtime cost vs late penalty (`overtime`)
+
+`bobbin-works overtime` answers a planner's question: *is paying overtime
+cheaper than paying the late penalty?* It takes a normal schedule input plus
+optional due dates and overtime allowances:
+
+```json
+"orders": [
+  { "product": "A", "quantity": 15,
+    "due_at": "2026-01-06T12:20:00", "late_penalty_per_hour": 40.0 }
+],
+"overtime": {
+  "resources": [
+    { "resource": "Finish", "max_overtime_minutes_per_day": 120,
+      "overtime_cost_per_hour": 15.0 }
+  ]
+}
+```
+
+- `due_at` is local wall-clock `YYYY-MM-DDTHH:MM:SS` in the site zone (DST
+  gaps are rejected). `late_penalty_per_hour` requires `due_at`; duplicate
+  orders for the same product must agree on due-date presence and penalty
+  rate; both rates and `overtime_cost_per_hour` must be finite and
+  non-negative, and `max_overtime_minutes_per_day` non-negative. Unknown or
+  duplicate overtime resources are rejected. All commands share this input
+  validation, while `schedule`, `capacity`, and `validate` ignore the validated
+  due-date and overtime fields for scheduling behavior, so adding valid fields
+  changes no existing output.
+- An extension grants one resource up to its cap of extra minutes after its
+  **last shift of each production date**, as a resource-specific overtime
+  fragment — other resources sharing the shift pattern stay nominal.
+- Tardiness is measured on the order's **last released unit's completion**
+  (final route step end, tails included): `max(0, completion − due_at)`.
+  Deferred units have no completion inside the horizon; their quantity is
+  reported separately. Orders without `due_at` carry no tardiness.
+- The analyzer compares the **baseline** (zero overtime) against the extended
+  plan found by a deterministic exact re-scheduling search: every candidate
+  extension is evaluated by **re-running the exact scheduler**, never
+  estimated. The search minimizes total tardiness first and total late penalty
+  second, granting single-minute steps first and falling back to multi-minute
+  and synchronized same-date multi-resource probes (narrowed heuristically by
+  binary halving, which does not exhaustively guarantee the earliest effective
+  step when deferred-unit releases make tardiness non-monotone) when no single
+  minute improves the objective, then removing unneeded minutes and
+  **verifying** that removing any remaining granted minute worsens the
+  outcome. The result is a verified coordinate-wise minimum
+  (`verified_minimal`), not a claim of global optimality; extensions that would
+  make the schedule infeasible (e.g. move the bottleneck to a middle operation)
+  are skipped, and non-finite monetary totals fail with `ArithmeticOverflow`.
+- The report gives baseline vs extended makespan, per-order completion and
+  tardiness, overtime minutes/hours/cost per resource, `penalty_saved`, and
+  `net_cost_delta = overtime cost − penalty saved` (negative saves money), in
+  deterministic JSON and a human-readable table. Granted minutes are paid at
+  the hourly rate even if work does not ultimately fill them.
+
+Run the worked example (`examples/overtime_plan.json`): A, Sew 20 min →
+Finish 60 min, quantity 15, two DAY shifts 08:00–16:00 (UTC) on Jan 5–6, due
+Jan 6 12:20 at 40/h; Finish may extend 120 min/day at 15/h.
+
+| Quantity | Baseline | Extended |
+| --- | --- | --- |
+| Last completion | Jan 6 15:20 | Jan 6 13:20 |
+| Tardiness | 3 h (10800 s) | 1 h (3600 s) |
+| Late penalty | 120.00 | 40.00 |
+| Makespan | 112800 s | 105600 s |
+| Overtime | 0 | Finish Jan 5 +120 min (2 h, 30.00) |
+
+Hand-derived: unit 8 splits 15:20–16:00 + Jan 6 08:00–08:20 at baseline; the
+120-minute Jan 5 extension pulls the chain forward so unit 10 splits
+17:20–18:00 + Jan 6 08:00–08:20. Jan 6 needs no extension (work ends inside
+the nominal shift) and is never granted. **Penalty saved 80.00, net cost delta
+−50.00.** `tests/overtime.rs::hand_traced_worked_example` asserts every value.
 
 ## Line balancing (`balance`)
 
@@ -471,6 +600,20 @@ bobbin-works schedule --input examples/berlin.json --svg gantt.svg
   and a ramped unit that cannot finish inside the horizon defers whole. When no
   product declares a curve the `ramp` block is omitted and the schedule is
   byte-identical to a schedule without the feature.
+- **Progressive transfer bundles** move `transfer_batch_size` units as one
+  downstream operation; unit counts conserve exactly (the `units` fields of a
+  style's operations on every route step sum to its released quantity), a
+  resource never runs two operations or setups at once, and the `flow` block
+  reports exact peak WIP and lead times from half-open
+  `[drum finish, final completion)` intervals. When no order declares a batch
+  the `flow` block and the `units` field are omitted and the schedule is
+  byte-identical to a schedule without the feature.
+- **Overtime analysis** (`overtime` subcommand) reports only exact
+  consequences of re-running the scheduler: every tardiness, makespan, and
+  cost figure derives from scheduled instants, and `verified_minimal` certifies
+  that each granted overtime minute was checked necessary by removing it and
+  re-scheduling. Due dates and overtime allowances are ignored by `schedule`,
+  `capacity`, and `validate`.
 
 ## Time-zone and DST semantics
 
@@ -507,8 +650,10 @@ including downtime; available/productive time (SEMI E10 state partition);
 bottleneck detection; a deterministic drum schedule and rope release; buffer
 colors; sequence-dependent changeover (setup) matrices; deterministic
 sewing-line / multi-station balancing (RPW); per-style learning-curve ramp-up;
-operator skill-matrix assignment (exact minimax); a self-contained SVG Gantt
-timeline export; human and JSON reports.
+operator skill-matrix assignment (exact minimax); progressive transfer-bundle
+flow with exact WIP and lead-time reporting; overtime cost vs late-penalty
+analysis (verified coordinate-wise minimal extensions); a self-contained SVG
+Gantt timeline export; human and JSON reports.
 
 Out of scope for v1:
 
@@ -591,9 +736,26 @@ bobbin-works balance --input examples/balance_skilled.json
 #   a machine type with no qualified operator -> exit 1: InfeasibleBalance
 ```
 
+Reproduce the Wave 3 worked examples (ADR-004 section 9) and check them against
+the tables above:
+
+```bash
+# Bundles of 2: makespan 4200 s, peak WIP 2, average lead time 900 s.
+bobbin-works schedule --input examples/transfer_batch.json
+
+# Overtime: Finish Jan 5 +120 min, penalty saved 80.00, net cost delta -50.00.
+bobbin-works overtime --input examples/overtime_plan.json
+
+# Failure paths through the same public interface:
+#   transfer_batch_size 0 or > quantity -> exit 1: InvalidInput
+#   a negative overtime rate or cap     -> exit 1: InvalidInput
+#   an f64-overflowing rate literal     -> exit 1: parse error
+```
+
 Run `cargo test --release --locked` for the full acceptance and regression suite
 (including `tests/changeover.rs`, `tests/balance.rs`, `tests/learning_curve.rs`,
-`tests/skill_matrix.rs`, and `tests/gantt.rs`).
+`tests/skill_matrix.rs`, `tests/gantt.rs`, `tests/transfer_batch.rs`, and
+`tests/overtime.rs`).
 
 ## Development
 

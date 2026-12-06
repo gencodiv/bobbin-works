@@ -4,7 +4,8 @@
 //! second over its available intervals (shift union minus downtime), so work
 //! pauses across downtime and shift boundaries. The rope releases only the
 //! units the drum can consume; the rest are deferred. Downstream resources follow the
-//! drum with unit transfer and precedence.
+//! drum with unit transfer and precedence, or with progressive transfer
+//! batches when an order declares `transfer_batch_size`.
 
 use std::collections::BTreeMap;
 
@@ -57,11 +58,16 @@ pub fn buffer_color(elapsed_minutes: i64, buffer_minutes: i64) -> BufferColor {
 }
 
 /// One scheduled operation on a resource. A drum operation may be split into
-/// several segments by downtime or a shift boundary.
+/// several segments by downtime or a shift boundary. `unit` is the lowest
+/// unit index in the operation; `units` is how many units it covers (a
+/// progressive transfer batch moves as one operation). Unit transfer always
+/// reports one unit per operation and omits the field.
 #[derive(Debug, Clone, Serialize)]
 pub struct OperationRecord {
     pub product: String,
     pub unit: u64,
+    #[serde(default, skip_serializing_if = "is_one")]
+    pub units: u64,
     pub segments: Vec<Interval>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -80,6 +86,9 @@ fn is_false(b: &bool) -> bool {
 }
 fn is_zero(v: &i64) -> bool {
     *v == 0
+}
+fn is_one(v: &u64) -> bool {
+    *v == 1
 }
 
 /// One sequence-dependent setup consumed on a resource between two products.
@@ -161,6 +170,43 @@ pub struct ProductRamp {
     pub ramp_loss_seconds: i64,
 }
 
+/// Progressive-bundle flow of one style: how its units moved downstream.
+///
+/// A unit is **in work in process (WIP)** from the instant it leaves the drum
+/// until its last route operation ends; the intervals are half-open, so a
+/// unit that completes exactly when the next one is released is not counted
+/// twice. `peak_wip_units` is the exact maximum of that count over the
+/// horizon, and the lead time of a unit is `completion − release` (pauses
+/// and waiting included).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProductFlow {
+    pub product: String,
+    /// Declared batch size; `1` for a style transferred unit by unit.
+    pub transfer_batch_size: u32,
+    /// Units that left the drum (deferred units never enter the flow).
+    pub units: u64,
+    pub peak_wip_units: u64,
+    /// Sum of every unit's lead time, exact seconds.
+    pub total_lead_time_seconds: i64,
+    /// `total_lead_time_seconds / units`; `0.0` when no unit was released.
+    pub average_lead_time_seconds: f64,
+}
+
+/// Schedule summary of progressive-bundle flow. Present only when at least
+/// one order declares `transfer_batch_size`, so unit-transfer schedules are
+/// byte-identical to before.
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowSummary {
+    pub products: Vec<ProductFlow>,
+    /// Peak over all styles of the number of units in WIP at one instant.
+    pub peak_wip_units: u64,
+    /// Mean lead time over every released unit of every style.
+    pub average_lead_time_seconds: f64,
+    /// First drum start to the last completion of any unit (drum end for a
+    /// single-step route), exact seconds.
+    pub makespan_seconds: i64,
+}
+
 /// The complete schedule output.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScheduleOutput {
@@ -181,6 +227,10 @@ pub struct ScheduleOutput {
     /// when no product declares a `learning_curve`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ramp: Vec<ProductRamp>,
+    /// Progressive-bundle flow summary; omitted (and absent from JSON) when
+    /// no order declares `transfer_batch_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<FlowSummary>,
 }
 
 /// Result of consuming minutes from a set of available intervals.
@@ -391,6 +441,96 @@ fn ramp_unit_seconds(
     })
 }
 
+/// One released unit's WIP interval: (drum finish, final completion).
+type WipInterval = (DateTime<Utc>, DateTime<Utc>);
+
+/// Exact peak count of half-open WIP intervals `[release, completion)` over
+/// the timeline. Events at one instant process completions before releases,
+/// so a unit completing exactly when another is released is never counted
+/// twice; zero-width intervals contribute nothing.
+fn peak_wip(events: &[WipInterval]) -> u64 {
+    let mut deltas: Vec<(DateTime<Utc>, i64)> = Vec::with_capacity(events.len() * 2);
+    for &(release, completion) in events {
+        if release < completion {
+            deltas.push((release, 1));
+            deltas.push((completion, -1));
+        }
+    }
+    deltas.sort();
+    let mut count: i64 = 0;
+    let mut peak: i64 = 0;
+    for (_, delta) in deltas {
+        count += delta;
+        peak = peak.max(count);
+    }
+    peak as u64
+}
+
+/// Progressive-bundle flow summary over every released unit. Only called when
+/// at least one order declares `transfer_batch_size`, so unit-transfer
+/// schedules never carry a `flow` block.
+fn flow_summary(
+    resolved: &Resolved,
+    drum_ops: &[OperationRecord],
+    events: &BTreeMap<String, Vec<WipInterval>>,
+) -> Result<FlowSummary, BobbinError> {
+    let overflow = |product: &str| {
+        BobbinError::new(
+            ErrorCode::ArithmeticOverflow,
+            format!(
+                "lead-time total for '{}' overflows the supported range",
+                product
+            ),
+        )
+    };
+    let mut products: Vec<ProductFlow> = Vec::new();
+    let mut all: Vec<WipInterval> = Vec::new();
+    let mut grand_total: i128 = 0;
+    let mut grand_units: u64 = 0;
+    for product in &resolved.sequence {
+        let ev = events.get(product).map(|v| v.as_slice()).unwrap_or(&[]);
+        let units = ev.len() as u64;
+        let total: i128 = ev
+            .iter()
+            .map(|&(r, c)| i128::from((c - r).num_seconds()))
+            .sum();
+        let total = i64::try_from(total).map_err(|_| overflow(product))?;
+        products.push(ProductFlow {
+            product: product.clone(),
+            transfer_batch_size: resolved.transfer_batches.get(product).copied().unwrap_or(1),
+            units,
+            peak_wip_units: peak_wip(ev),
+            total_lead_time_seconds: total,
+            average_lead_time_seconds: if units > 0 {
+                total as f64 / units as f64
+            } else {
+                0.0
+            },
+        });
+        all.extend_from_slice(ev);
+        grand_total += i128::from(total);
+        grand_units += units;
+    }
+    let grand_total = i64::try_from(grand_total).map_err(|_| overflow("all styles"))?;
+    let makespan_seconds = match (
+        drum_ops.iter().map(|o| o.start).min(),
+        all.iter().map(|&(_, c)| c).max(),
+    ) {
+        (Some(start), Some(end)) => (end - start).num_seconds(),
+        _ => 0,
+    };
+    Ok(FlowSummary {
+        products,
+        peak_wip_units: peak_wip(&all),
+        average_lead_time_seconds: if grand_units > 0 {
+            grand_total as f64 / grand_units as f64
+        } else {
+            0.0
+        },
+        makespan_seconds,
+    })
+}
+
 /// Run the full schedule.
 pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     let rows = capacity(resolved)?;
@@ -533,6 +673,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                 drum_ops.push(OperationRecord {
                     product: product.clone(),
                     unit,
+                    units: 1,
                     segments: res.segments,
                     start,
                     end,
@@ -551,7 +692,51 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         last_drum_product = Some(product.clone());
     }
 
-    // --- Downstream timeline (unit transfer, precedence) ---
+    // --- Transfer groups ---
+    //
+    // A transfer group is the set of units that moves downstream as one
+    // operation: `transfer_batch_size` consecutive units of a style, or a
+    // single unit when the style transfers unit by unit (the legacy path).
+    // The final group of a style carries the remainder and may be shorter
+    // than the declared batch. Groups keep drum release order, so downstream
+    // precedence and resource serialization are unchanged.
+    struct TransferGroup {
+        product: String,
+        first_unit: u64,
+        units: u64,
+        /// Drum finish of the group's last unit: the earliest instant the
+        /// group can start its second route step.
+        upstream_finish: DateTime<Utc>,
+        /// Drum finish of every unit in the group, in unit order. A unit
+        /// enters WIP at its own drum finish, not at the group's transfer.
+        releases: Vec<DateTime<Utc>>,
+    }
+    let mut groups: Vec<TransferGroup> = Vec::new();
+    {
+        let mut i = 0;
+        while i < released_units.len() {
+            let product = released_units[i].0.clone();
+            let batch = resolved
+                .transfer_batches
+                .get(&product)
+                .copied()
+                .unwrap_or(1) as usize;
+            let mut j = i + 1;
+            while j < released_units.len() && j - i < batch && released_units[j].0 == product {
+                j += 1;
+            }
+            groups.push(TransferGroup {
+                first_unit: released_units[i].1,
+                units: (j - i) as u64,
+                upstream_finish: released_units[j - 1].2,
+                releases: released_units[i..j].iter().map(|r| r.2).collect(),
+                product,
+            });
+            i = j;
+        }
+    }
+
+    // --- Downstream timeline (unit / bundle transfer, precedence) ---
     //
     // Each operation uses its resource's available intervals. Work beyond the
     // horizon is labeled as a tail. A resource that switches products consumes
@@ -580,8 +765,12 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             downstream_trackers.insert(r.clone(), RampTracker::default());
         }
     }
-    for (product, unit, drum_finish) in &released_units {
-        let mut prev_finish = *drum_finish;
+    // Per-style WIP events: (drum finish, final completion) of every released
+    // unit. A single-step route completes at the drum, a zero-width interval.
+    let mut flow_events: BTreeMap<String, Vec<WipInterval>> = BTreeMap::new();
+    for group in &groups {
+        let product = &group.product;
+        let mut prev_finish = group.upstream_finish;
         for step in resolved.products[product].route.iter().skip(1) {
             let avail = available
                 .get(&step.resource)
@@ -637,33 +826,69 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
 
             let unit_min = step.minutes as i64;
             let curve = resolved.learning_curves.get(product).map(|v| v.as_slice());
-            let mut res = match curve {
-                None => consume(avail, start, unit_min),
-                Some(profile) => {
-                    let start_inst = next_start(avail, start).unwrap_or_else(|| match shift_end {
-                        Some(se) if se > start => se,
-                        _ => start,
-                    });
-                    let date = production_date_of(resolved, &step.resource, start_inst);
-                    let day = downstream_trackers
-                        .get_mut(&step.resource)
-                        .expect("downstream tracker initialized")
-                        .day_for(product, date);
-                    let eff = ramp_unit_seconds(unit_min, profile, day, product)?;
-                    consume_seconds(avail, start, eff)
+            let mut res = if group.units == 1 {
+                // Unit transfer: the unchanged legacy consume path.
+                match curve {
+                    None => consume(avail, start, unit_min),
+                    Some(profile) => {
+                        let start_inst =
+                            next_start(avail, start).unwrap_or_else(|| match shift_end {
+                                Some(se) if se > start => se,
+                                _ => start,
+                            });
+                        let date = production_date_of(resolved, &step.resource, start_inst);
+                        let day = downstream_trackers
+                            .get_mut(&step.resource)
+                            .expect("downstream tracker initialized")
+                            .day_for(product, date);
+                        let eff = ramp_unit_seconds(unit_min, profile, day, product)?;
+                        consume_seconds(avail, start, eff)
+                    }
                 }
+            } else {
+                // Progressive bundle: the whole batch is one operation. Every
+                // unit of the batch consumes the ramp day of the batch's start
+                // instant (they share one operation, hence one start day).
+                let per_unit_secs: i128 = match curve {
+                    None => i128::from(unit_min) * 60,
+                    Some(profile) => {
+                        let start_inst =
+                            next_start(avail, start).unwrap_or_else(|| match shift_end {
+                                Some(se) if se > start => se,
+                                _ => start,
+                            });
+                        let date = production_date_of(resolved, &step.resource, start_inst);
+                        let day = downstream_trackers
+                            .get_mut(&step.resource)
+                            .expect("downstream tracker initialized")
+                            .day_for(product, date);
+                        i128::from(ramp_unit_seconds(unit_min, profile, day, product)?)
+                    }
+                };
+                let batch_secs = i64::try_from(per_unit_secs * i128::from(group.units))
+                    .map_err(|_| {
+                        BobbinError::new(
+                            ErrorCode::ArithmeticOverflow,
+                            format!(
+                                "transfer-batch run time for '{}' on '{}' exceeds the supported duration range",
+                                product, step.resource
+                            ),
+                        )
+                        .resource(&step.resource)
+                    })?;
+                consume_seconds(avail, start, batch_secs)
             };
             let tail = res.remaining_seconds > 0;
             let spillover_minutes = if tail {
                 // Exact remaining work; the consumed part plus the tail sum to
-                // the unit's full duration even across a sub-minute boundary.
+                // the batch's full duration even across a sub-minute boundary.
                 place_tail(&mut res, shift_end, &step.resource)?
             } else {
                 0
             };
             if curve.is_some() {
                 let entry = ramp_acc.entry(product.clone()).or_insert((0, 0));
-                entry.0 += i128::from(unit_min) * 60;
+                entry.0 += i128::from(unit_min) * 60 * i128::from(group.units);
                 entry.1 += i128::from(total_seconds(&res.segments));
             }
             let op_start = res.segments.first().map(|s| s.start).unwrap_or(res.next);
@@ -673,7 +898,8 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                 .expect("downstream resource initialized")
                 .push(OperationRecord {
                     product: product.clone(),
-                    unit: *unit,
+                    unit: group.first_unit,
+                    units: group.units,
                     segments: res.segments,
                     start: op_start,
                     end: op_end,
@@ -683,6 +909,19 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             cursors.insert(step.resource.clone(), op_end);
             last_product_by_resource.insert(step.resource.clone(), product.clone());
             prev_finish = op_end;
+        }
+        // Every unit of the group completes at the group's final operation
+        // end; on a single-step route each unit completes as it leaves the
+        // drum (zero-width WIP interval and zero lead time).
+        let entry = flow_events.entry(product.clone()).or_default();
+        if resolved.products[product].route.len() == 1 {
+            for &release in &group.releases {
+                entry.push((release, release));
+            }
+        } else {
+            for &release in &group.releases {
+                entry.push((release, prev_finish));
+            }
         }
     }
 
@@ -846,6 +1085,15 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         });
     }
 
+    // --- Progressive-bundle flow summary ---
+    // Present only when at least one order declares a transfer batch, so a
+    // unit-transfer schedule serializes byte-identically to before.
+    let flow = if resolved.transfer_batches.is_empty() {
+        None
+    } else {
+        Some(flow_summary(resolved, &drum_ops, &flow_events)?)
+    };
+
     Ok(ScheduleOutput {
         site: resolved.site_name.clone(),
         zone: resolved.zone_name.clone(),
@@ -871,5 +1119,6 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         deferred: deferred_batches,
         buffer_minutes,
         ramp,
+        flow,
     })
 }

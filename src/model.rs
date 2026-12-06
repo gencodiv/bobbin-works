@@ -103,6 +103,43 @@ pub struct Product {
 pub struct Order {
     pub product: String,
     pub quantity: u64,
+    /// Optional progressive-bundle size: downstream operations start as soon
+    /// as a complete batch of this many units leaves the upstream station.
+    /// Must be `>= 1` and `<= quantity`. Absent, units transfer one at a time
+    /// exactly as before.
+    #[serde(default)]
+    pub transfer_batch_size: Option<u32>,
+    /// Optional due instant, local wall-clock `YYYY-MM-DDTHH:MM:SS` in the
+    /// site zone. Only the `overtime` analyzer reads it.
+    #[serde(default)]
+    pub due_at: Option<String>,
+    /// Optional late penalty per hour of tardiness, for the `overtime`
+    /// analyzer. Requires `due_at`; must be finite and non-negative.
+    #[serde(default)]
+    pub late_penalty_per_hour: Option<f64>,
+}
+
+/// Per-resource overtime allowance for the `overtime` analyzer: how far the
+/// resource's last shift on a production date may be extended, and what an
+/// hour of that extension costs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OvertimeResourceInput {
+    pub resource: String,
+    /// Maximum extension minutes per production date; non-negative.
+    pub max_overtime_minutes_per_day: i64,
+    /// Cost of one hour of overtime; finite and non-negative.
+    pub overtime_cost_per_hour: f64,
+}
+
+/// Optional overtime configuration consumed by `bobbin-works overtime`. It is
+/// ignored by `schedule`, `capacity`, and `validate`, so an input that adds it
+/// schedules exactly as before.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OvertimeInput {
+    #[serde(default)]
+    pub resources: Vec<OvertimeResourceInput>,
 }
 
 /// One sequence-dependent changeover definition: switching a resource from
@@ -167,6 +204,9 @@ pub struct ScheduleInput {
     /// Optional sequence-dependent changeover (setup) matrix.
     #[serde(default)]
     pub changeovers: Option<ChangeoverInput>,
+    /// Optional per-resource overtime allowance for the `overtime` analyzer.
+    #[serde(default)]
+    pub overtime: Option<OvertimeInput>,
 }
 
 fn default_true() -> bool {
@@ -203,6 +243,22 @@ impl ResolvedChangeovers {
     }
 }
 
+/// A validated per-resource overtime allowance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedOvertime {
+    pub resource: String,
+    pub max_overtime_minutes_per_day: i64,
+    pub overtime_cost_per_hour: f64,
+}
+
+/// A validated order due date: the due instant (UTC) and the late penalty per
+/// hour of tardiness.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDue {
+    pub due_at: chrono::DateTime<chrono::Utc>,
+    pub late_penalty_per_hour: f64,
+}
+
 /// The trusted internal model produced by [`resolve`].
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -228,6 +284,13 @@ pub struct Resolved {
     pub learning_curves: BTreeMap<String, Vec<i64>>,
     /// Last materialized production date (for the next-production-date of deferred work).
     pub last_production_date: NaiveDate,
+    /// Progressive-bundle size per product; only products whose order declares
+    /// `transfer_batch_size` appear.
+    pub transfer_batches: BTreeMap<String, u32>,
+    /// Due date and late penalty per product, for the `overtime` analyzer.
+    pub due: BTreeMap<String, ResolvedDue>,
+    /// Validated per-resource overtime allowances, in resource name order.
+    pub overtime: Vec<ResolvedOvertime>,
 }
 
 /// Decimal resolution of an efficiency or skill multiplier. The boundary
@@ -594,6 +657,9 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
 
     // Orders.
     let mut orders: BTreeMap<String, u64> = BTreeMap::new();
+    let mut transfer_batches: BTreeMap<String, u32> = BTreeMap::new();
+    let mut due: BTreeMap<String, ResolvedDue> = BTreeMap::new();
+    let mut seen_order_products: std::collections::BTreeSet<String> = Default::default();
     for o in &input.orders {
         if o.quantity == 0 {
             return Err(BobbinError::new(
@@ -606,6 +672,111 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
                 ErrorCode::InvalidInput,
                 format!("order references unknown product '{}'", o.product),
             ));
+        }
+        // Progressive bundles: the batch is strictly positive and never
+        // exceeds the order quantity (a batch larger than the order is a
+        // full-lot transfer, spelled out by `quantity` itself). Duplicate
+        // orders of a product merge into one, so they must agree on the batch
+        // (both declare the same size, or both omit it).
+        if let Some(batch) = o.transfer_batch_size {
+            if batch == 0 {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "order for '{}' has transfer_batch_size 0; it must be at least 1",
+                        o.product
+                    ),
+                ));
+            }
+            if u64::from(batch) > o.quantity {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "order for '{}' has transfer_batch_size {} greater than its quantity {}",
+                        o.product, batch, o.quantity
+                    ),
+                ));
+            }
+        }
+        let already_seen = seen_order_products.contains(&o.product);
+        if already_seen {
+            let previous = transfer_batches.get(&o.product).copied();
+            if previous != o.transfer_batch_size {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "orders for '{}' declare conflicting transfer_batch_size values {:?} and {:?}",
+                        o.product, previous, o.transfer_batch_size
+                    ),
+                ));
+            }
+        }
+        seen_order_products.insert(o.product.clone());
+        if let Some(batch) = o.transfer_batch_size {
+            transfer_batches.insert(o.product.clone(), batch);
+        }
+        // Due date and late penalty (read only by the overtime analyzer). A
+        // penalty without a due instant has nothing to penalize.
+        if let Some(rate) = o.late_penalty_per_hour {
+            if !rate.is_finite() {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "order for '{}' late_penalty_per_hour must be a finite number",
+                        o.product
+                    ),
+                ));
+            }
+            if rate < 0.0 {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "order for '{}' late_penalty_per_hour must be non-negative, got {}",
+                        o.product, rate
+                    ),
+                ));
+            }
+            if o.due_at.is_none() {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "order for '{}' declares late_penalty_per_hour without due_at",
+                        o.product
+                    ),
+                ));
+            }
+        }
+        let resolved_due = if let Some(d) = &o.due_at {
+            let due_local = parse_local_datetime(d)?;
+            let due_at = resolve_required(&zone, due_local, Fold::First, &input.site.zone)?;
+            let rate = o.late_penalty_per_hour.unwrap_or(0.0);
+            Some(ResolvedDue {
+                due_at,
+                late_penalty_per_hour: rate,
+            })
+        } else {
+            None
+        };
+        if already_seen {
+            let same_due = match (due.get(&o.product), &resolved_due) {
+                (None, None) => true,
+                (Some(prev), Some(curr)) => {
+                    prev.due_at == curr.due_at
+                        && prev.late_penalty_per_hour == curr.late_penalty_per_hour
+                }
+                _ => false,
+            };
+            if !same_due {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "orders for '{}' declare conflicting due_at or late_penalty_per_hour",
+                        o.product
+                    ),
+                ));
+            }
+        } else if let Some(rd) = resolved_due {
+            due.insert(o.product.clone(), rd);
         }
         let quantity = orders.entry(o.product.clone()).or_insert(0);
         *quantity = quantity.checked_add(o.quantity).ok_or_else(|| {
@@ -723,6 +894,59 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
         }
     }
 
+    // Overtime allowances.
+    let mut overtime: Vec<ResolvedOvertime> = Vec::new();
+    if let Some(ot) = &input.overtime {
+        let mut seen: std::collections::BTreeSet<&str> = Default::default();
+        for r in &ot.resources {
+            if !seen.insert(r.resource.as_str()) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("duplicate overtime resource '{}'", r.resource),
+                ));
+            }
+            if !input.resources.iter().any(|x| x == &r.resource) {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!("overtime references unknown resource '{}'", r.resource),
+                ));
+            }
+            if r.max_overtime_minutes_per_day < 0 {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "overtime max_overtime_minutes_per_day for '{}' must be non-negative, got {}",
+                        r.resource, r.max_overtime_minutes_per_day
+                    ),
+                ));
+            }
+            if !r.overtime_cost_per_hour.is_finite() {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "overtime overtime_cost_per_hour for '{}' must be a finite number",
+                        r.resource
+                    ),
+                ));
+            }
+            if r.overtime_cost_per_hour < 0.0 {
+                return Err(BobbinError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "overtime overtime_cost_per_hour for '{}' must be non-negative, got {}",
+                        r.resource, r.overtime_cost_per_hour
+                    ),
+                ));
+            }
+            overtime.push(ResolvedOvertime {
+                resource: r.resource.clone(),
+                max_overtime_minutes_per_day: r.max_overtime_minutes_per_day,
+                overtime_cost_per_hour: r.overtime_cost_per_hour,
+            });
+        }
+        overtime.sort_by(|a, b| a.resource.cmp(&b.resource));
+    }
+
     Ok(Resolved {
         site_name: input.site.name.clone(),
         zone_name: input.site.zone.clone(),
@@ -742,5 +966,8 @@ pub fn resolve(input: &ScheduleInput) -> Result<Resolved, BobbinError> {
         },
         learning_curves,
         last_production_date,
+        transfer_batches,
+        due,
+        overtime,
     })
 }
