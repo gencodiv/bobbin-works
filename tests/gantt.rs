@@ -137,3 +137,35 @@ fn cli_without_svg_flag_writes_no_file() {
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(s.contains("Bottleneck: Mill"));
 }
+
+#[test]
+fn svg_sanitizes_xml_1_0_forbidden_control_characters() {
+    let json = serde_json::json!({
+        "site": { "name": "Plant\u{0001}A", "zone": "UTC" },
+        "production_dates": ["2026-01-05"],
+        "shifts": [{ "name": "DAY", "start": "08:00", "end": "10:00", "resources": ["Line\u{0001}"] }],
+        "resources": ["Line\u{0001}"],
+        "products": [{ "name": "P\u{0001}\u{000B}2", "route": [{ "resource": "Line\u{0001}", "minutes": 30 }] }],
+        "orders": [{ "product": "P\u{0001}\u{000B}2", "quantity": 1 }],
+        "sequence": ["P\u{0001}\u{000B}2"]
+    });
+    let input: bobbin_works::ScheduleInput = serde_json::from_value(json).unwrap();
+    let resolved = bobbin_works::resolve(&input).unwrap();
+    let output = bobbin_works::schedule(&resolved).unwrap();
+    let svg = bobbin_works::gantt::svg(&output, &resolved.downtime);
+    assert!(svg.starts_with("<svg"));
+    assert!(
+        !svg.chars().any(|c| matches!(
+            c,
+            '\u{0000}'..='\u{0008}'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{000E}'..='\u{001F}'
+                | '\u{FFFE}'
+                | '\u{FFFF}'
+        )),
+        "SVG must contain zero XML 1.0 forbidden characters"
+    );
+    assert!(svg.contains("Line\u{FFFD}"));
+    assert!(svg.contains("P\u{FFFD}\u{FFFD}2"));
+}

@@ -395,7 +395,7 @@ fn multiplier_micro(m: f64, context: &str) -> Result<i64, BobbinError> {
             format!("{} rounds to zero; the resolution is 1e-6", context),
         ));
     }
-    if micro > i64::MAX as f64 {
+    if micro >= i64::MAX as f64 {
         return Err(BobbinError::new(
             ErrorCode::ArithmeticOverflow,
             format!("{} exceeds the supported range", context),

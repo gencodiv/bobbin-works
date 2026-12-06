@@ -331,3 +331,49 @@ fn ramp_is_deterministic_across_invocations() {
     let second = bobbin_works::report::json(&schedule(&resolve_json(json).unwrap()).unwrap());
     assert_eq!(first, second);
 }
+
+#[test]
+fn downstream_tail_pushed_past_midnight_uses_next_day_efficiency() {
+    // Mill (drum) finishes unit 1 at 22:00 and unit 2 at 23:00 on 2026-01-05.
+    // Drill (downstream) has shift 22:00-02:00 crossing midnight, with downtime
+    // 23:00-02:00 covering the rest of the shift. Unit 1 runs 22:00-23:00 on
+    // Drill (day 1, eff 0.5 -> 60 min = 3600 s). Unit 2 is ready at 23:00, has
+    // no remaining available interval, and its tail starts at shift_end 02:00
+    // on 2026-01-06 -> day 2 efficiency 1.0 -> 30 min (1800 s), ending 02:30.
+    let json = serde_json::json!({
+        "site": { "name": "Midnight", "zone": "UTC" },
+        "production_dates": ["2026-01-05"],
+        "shifts": [
+            { "name": "M", "start": "19:00", "end": "23:00", "resources": ["Mill"] },
+            { "name": "D", "start": "20:55", "end": "02:00", "resources": ["Drill"] }
+        ],
+        "resources": ["Mill", "Drill"],
+        "reason_codes": [{ "code": "PM", "category": "planned" }],
+        "downtime": [
+            { "resource": "Drill", "start": "2026-01-05T23:00:00", "end": "2026-01-06T02:00:00", "reason": "PM", "category": "planned" }
+        ],
+        "products": [{
+            "name": "A",
+            "route": [
+                { "resource": "Mill", "minutes": 60 },
+                { "resource": "Drill", "minutes": 30 }
+            ],
+            "learning_curve": { "daily_efficiency": [0.5, 1.0] }
+        }],
+        "orders": [{ "product": "A", "quantity": 2 }],
+        "sequence": ["A"],
+        "recurring": false
+    });
+    let resolved = resolve_json(&json.to_string()).unwrap();
+    let out = schedule(&resolved).unwrap();
+    let drill = out
+        .downstream
+        .iter()
+        .find(|t| t.resource == "Drill")
+        .unwrap();
+    assert_eq!(drill.operations.len(), 2);
+    let u2 = &drill.operations[1];
+    assert!(u2.tail);
+    assert_eq!(u2.start.to_rfc3339(), "2026-01-06T02:00:00+00:00");
+    assert_eq!(u2.end.to_rfc3339(), "2026-01-06T02:30:00+00:00");
+}

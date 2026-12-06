@@ -46,6 +46,13 @@ fn escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // XML 1.0 §2.2 forbids C0 controls other than TAB/LF/CR and U+FFFE/U+FFFF.
+            '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}' => out.push('\u{FFFD}'),
             _ => out.push(c),
         }
     }

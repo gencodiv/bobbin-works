@@ -640,7 +640,10 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
             let mut res = match curve {
                 None => consume(avail, start, unit_min),
                 Some(profile) => {
-                    let start_inst = next_start(avail, start).unwrap_or(start);
+                    let start_inst = next_start(avail, start).unwrap_or_else(|| match shift_end {
+                        Some(se) if se > start => se,
+                        _ => start,
+                    });
                     let date = production_date_of(resolved, &step.resource, start_inst);
                     let day = downstream_trackers
                         .get_mut(&step.resource)
