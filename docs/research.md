@@ -108,3 +108,34 @@ their issuing bodies (SEMI, ISA) at the linked storefronts. No claim above goes
 beyond what the architecture decision record already relies on; the worked
 acceptance example in ADR-001 section 10 is reproduced by the test suite
 (`tests/berlin.rs`).
+
+## Line balancing and sequence-dependent setup (ADR-002)
+
+These sources informed the Wave 1 changeover matrix and the `balance` command.
+
+- **W. B. Helgeson and D. P. Birnie, _Assembly line balancing using the ranked
+  positional weight technique_**, Journal of Industrial Engineering 12(6),
+  394–398, 1961. Introduced the Ranked Positional Weight (RPW) heuristic.
+  Informed the balancing algorithm: an operation's positional weight is its own
+  SMV plus the SMV of every transitive successor; operations rank by decreasing
+  weight and take the first station that respects precedence, machine
+  compatibility, and the takt capacity. The union-of-successor-sets computation
+  (a shared descendant counted once) implements this definition exactly.
+- **A. Scholl and C. Becker, _State-of-the-art exact and heuristic solution
+  procedures for simple assembly line balancing_**, European Journal of
+  Operational Research 168(3), 666–693, 2006. DOI:
+  <https://doi.org/10.1016/j.ejor.2004.07.022>. Defines SALBP-1 (minimize stations
+  for a fixed cycle time) and SALBP-2 (minimize cycle time for a fixed station
+  count) and surveys exact versus heuristic procedures. Informed the decision to
+  ship deterministic RPW for v1 and keep exact SALBP-1 optimization out of scope,
+  and the reporting of both the theoretical minimum and the actual station count.
+
+Takt time (`available production time / customer demand`), bottleneck station
+(largest cycle time), line balance efficiency
+(`sum(smv) / (stations * bottleneck_cycle_time)`), and balance delay (its
+complement) are the textbook SALBP reporting quantities used verbatim. The
+sequence-dependent changeover matrix reuses the ADR-001 interval timeline and TOC
+bottleneck definition: setup is an interval-consuming activity counted in demand,
+not a bucket scalar, so it splits exactly across downtime and shift boundaries.
+The worked acceptance examples in ADR-002 section 8 are reproduced by
+`tests/changeover.rs` and `tests/balance.rs`.

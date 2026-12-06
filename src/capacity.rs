@@ -15,17 +15,30 @@ use crate::model::Resolved;
 
 /// Per-resource capacity picture. Demand-based utilization is the planning
 /// ratio; actual utilization (filled in after scheduling) uses scheduled work.
-/// Utilization is `None` when the resource has no available time (division by
-/// zero is undefined rather than a number).
+/// Both ratios include setup (changeover) time, which is real demand on the
+/// resource. Utilization is `None` when the resource has no available time
+/// (division by zero is undefined rather than a number).
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceCapacity {
     pub resource: String,
     pub available_minutes: i64,
+    /// Run demand: the sum of demanded operation minutes, without setup.
     pub demand_minutes: i64,
+    /// Setup demand from the sequence's product transitions on this resource.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub setup_demand_minutes: i64,
     pub demand_utilization: Option<f64>,
+    /// Scheduled run minutes, without setup.
     pub scheduled_minutes: i64,
+    /// Scheduled setup minutes, reported separately from run minutes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub scheduled_setup_minutes: i64,
     pub actual_utilization: Option<f64>,
     pub is_bottleneck: bool,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }
 
 /// The identified bottleneck and its shortfall.
@@ -90,6 +103,46 @@ pub fn demand_minutes(resolved: &Resolved) -> Result<BTreeMap<String, i64>, Bobb
     Ok(map)
 }
 
+/// Compute setup (changeover) demand per resource from the drum sequence.
+///
+/// A resource sees the ordered products whose routes visit it, in sequence
+/// order; every adjacent pair is one transition consuming the matrix's setup
+/// seconds. The first product on a resource needs no setup (nothing precedes
+/// it). Seconds sum exactly and truncate to whole minutes only at the
+/// aggregate, like every other minute counter.
+pub fn setup_demand_minutes(resolved: &Resolved) -> Result<BTreeMap<String, i64>, BobbinError> {
+    let mut map: BTreeMap<String, i64> = BTreeMap::new();
+    for r in &resolved.resources {
+        let mut total_secs: i128 = 0;
+        let mut prev: Option<&str> = None;
+        for product in &resolved.sequence {
+            let visits = resolved.products[product]
+                .route
+                .iter()
+                .any(|s| &s.resource == r);
+            if !visits {
+                continue;
+            }
+            if let Some(p) = prev {
+                total_secs += i128::from(resolved.changeovers.setup_seconds(p, product));
+                if total_secs > i64::MAX as i128 {
+                    return Err(BobbinError::new(
+                        ErrorCode::ArithmeticOverflow,
+                        format!(
+                            "setup demand for resource '{}' overflows the supported minute range",
+                            r
+                        ),
+                    )
+                    .resource(r));
+                }
+            }
+            prev = Some(product);
+        }
+        map.insert(r.clone(), (total_secs / 60) as i64);
+    }
+    Ok(map)
+}
+
 /// Compare two bottleneck candidates by utilization, then queued load, then
 /// name. Uses exact integer cross-multiplication so equal ratios tie regardless
 /// of floating-point rounding. A resource with no available time and positive
@@ -128,13 +181,27 @@ fn ccr_preferred(a: (&str, i64, i64), b: (&str, i64, i64)) -> bool {
 pub fn capacity(resolved: &Resolved) -> Result<Vec<ResourceCapacity>, BobbinError> {
     let available = available_intervals(resolved);
     let demand = demand_minutes(resolved)?;
+    let setup_demand = setup_demand_minutes(resolved)?;
 
     let mut rows = Vec::with_capacity(resolved.resources.len());
     for r in &resolved.resources {
         let avail = total_minutes(available.get(r).map(|v| v.as_slice()).unwrap_or(&[]));
         let load = *demand.get(r).unwrap_or(&0);
+        let setup = *setup_demand.get(r).unwrap_or(&0);
+        // Setup is real demand on the resource: the planning load is run plus
+        // setup. The sum is checked, never wrapped.
+        let total_load = load.checked_add(setup).ok_or_else(|| {
+            BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                format!(
+                    "total demand for resource '{}' overflows the supported minute range",
+                    r
+                ),
+            )
+            .resource(r)
+        })?;
         let demand_utilization = if avail > 0 {
-            Some(load as f64 / avail as f64)
+            Some(total_load as f64 / avail as f64)
         } else {
             // No available time: utilization is undefined (not a number).
             None
@@ -143,20 +210,24 @@ pub fn capacity(resolved: &Resolved) -> Result<Vec<ResourceCapacity>, BobbinErro
             resource: r.clone(),
             available_minutes: avail,
             demand_minutes: load,
+            setup_demand_minutes: setup,
             demand_utilization,
             scheduled_minutes: 0,
+            scheduled_setup_minutes: 0,
             actual_utilization: None,
             is_bottleneck: false,
         });
     }
 
     // Bottleneck: the resource with the highest demand utilization whose load
-    // meets or exceeds available time (a resource with positive demand and no
-    // available time qualifies with infinite utilization). Ties break on the
-    // larger queued load (excess demand), then on name for determinism.
+    // (run plus setup) meets or exceeds available time (a resource with
+    // positive demand and no available time qualifies with infinite
+    // utilization). Ties break on the larger queued load (excess demand),
+    // then on name for determinism.
     let mut best: Option<usize> = None;
     for (i, row) in rows.iter().enumerate() {
-        let is_ccr = row.demand_minutes > 0 && row.demand_minutes >= row.available_minutes;
+        let load = row.demand_minutes + row.setup_demand_minutes;
+        let is_ccr = load > 0 && load >= row.available_minutes;
         if !is_ccr {
             continue;
         }
@@ -164,14 +235,10 @@ pub fn capacity(resolved: &Resolved) -> Result<Vec<ResourceCapacity>, BobbinErro
             None => best = Some(i),
             Some(b) => {
                 let cur = &rows[b];
-                let a = (
-                    row.resource.as_str(),
-                    row.demand_minutes,
-                    row.available_minutes,
-                );
+                let a = (row.resource.as_str(), load, row.available_minutes);
                 let bval = (
                     cur.resource.as_str(),
-                    cur.demand_minutes,
+                    cur.demand_minutes + cur.setup_demand_minutes,
                     cur.available_minutes,
                 );
                 if ccr_preferred(a, bval) {
@@ -186,7 +253,7 @@ pub fn capacity(resolved: &Resolved) -> Result<Vec<ResourceCapacity>, BobbinErro
             let b = &rows[i];
             Bottleneck {
                 resource: Some(b.resource.clone()),
-                shortfall_minutes: b.demand_minutes - b.available_minutes,
+                shortfall_minutes: b.demand_minutes + b.setup_demand_minutes - b.available_minutes,
             }
         }
         None => Bottleneck {

@@ -287,3 +287,288 @@ same input produce the same report.
 **MSRV.** The dependency set pulls `clap` 4.6, whose `edition = "2024"` requires
 Rust 1.85, so the MSRV is 1.85 (verified with `cargo build --release --locked`
 on Rust 1.85.0), not the earlier unverified 1.74 claim.
+
+---
+
+# Bobbin Works ADR-002: Sequence-Dependent Changeovers and Deterministic Line Balancing
+
+- Status: Accepted
+- Date: 2026-12-06
+- Driver: Wave 1 feature request (changeover matrix + sewing-line balancing)
+- Scope: extends the ADR-001 interval core; adds no dependency
+
+## 1. Goal and problem
+
+ADR-001 answers which resource is the bottleneck when load is pure run time.
+Two real garment-floor facts change that answer:
+
+1. Switching a resource from one style to another consumes setup time that
+   depends on the *pair* of styles (a sequence-dependent changeover matrix).
+   Setup is real demand on the resource and must occupy the same shift calendar
+   and downtime intervals as run work, not a rounded scalar subtracted from a
+   shift total.
+2. Before a style reaches the floor, its operations must be assigned to sewing
+   stations so the line meets a target daily output. That is the simple assembly
+   line balancing problem (SALBP). The assignment must be deterministic,
+   precedence-respecting, machine-compatible, and hand-verifiable.
+
+This ADR fixes the changeover semantics, the balancing heuristic, their
+invariants, and their failure handling. It preserves 100% backward compatibility:
+an input without `changeovers` produces byte-identical output to ADR-001, and the
+`balance` command is a new, separate surface.
+
+## 2. Grounding: primary sources
+
+- **W. B. Helgeson and D. P. Birnie, _Assembly line balancing using the ranked
+  positional weight technique_**, Journal of Industrial Engineering 12(6),
+  394–398, 1961. Defines the Ranked Positional Weight (RPW) heuristic: the
+  positional weight of an operation is its own time plus the time of every
+  operation that must follow it; operations are ranked by decreasing weight and
+  assigned to the first station that fits. Informed the balancing algorithm and
+  the positional-weight definition (a shared descendant counts once, not once
+  per path).
+- **A. Scholl and C. Becker, _State-of-the-art exact and heuristic solution
+  procedures for simple assembly line balancing_**, European Journal of
+  Operational Research 168(3), 666–693, 2006. DOI
+  <https://doi.org/10.1016/j.ejor.2004.07.022>. Defines SALBP-1 (minimize the
+  number of stations for a fixed cycle time) and SALBP-2 (minimize cycle time
+  for a fixed station count), and surveys exact (branch-and-bound, ILP) versus
+  heuristic procedures. Informed the decision to ship a deterministic heuristic
+  (RPW) for v1 and to keep exact SALBP-1 optimization out of scope, consistent
+  with ADR-001's exclusion of constraint-solver optimization.
+
+Takt time is the standard lean ratio of available production time to customer
+demand: `takt = available_shift_minutes / target_daily_output`. The bottleneck
+station is the one with the largest cycle time; line balance efficiency is
+`sum(smv) / (stations * bottleneck_cycle_time)` and balance delay is its
+complement. These are the textbook SALBP reporting quantities, used verbatim.
+
+## 3. Changeover design options
+
+### Option A: setup as a bucket scalar
+
+Subtract `setup_minutes` from the shift's available scalar before scheduling.
+Simple, but it loses placement: a setup that crosses a downtime interval or a
+shift boundary cannot be split correctly, and the report cannot show when the
+setup actually runs. This is the ADR-001 Design B fidelity limit applied to
+setup.
+
+### Option B: setup as an interval-consuming activity (chosen)
+
+A setup is work like any other: it consumes the resource's available intervals
+(shift union minus downtime) through the same `consume` engine, exact to the
+second, pausing across downtime and shift boundaries and resuming in later
+segments. Its segments are reported separately from run segments. This reuses
+the single source of truth (the interval timeline) and inherits its exactness.
+
+### Scope: drum only vs every resource (chosen: every resource)
+
+The requirement is "when a resource transitions from product A to product B".
+Setup is therefore consumed on the drum *and* on every downstream resource that
+switches products. A resource sees the ordered products whose routes visit it,
+in drum sequence order; each adjacent pair is one transition. The first product
+on a resource needs no setup (nothing precedes it). A product that skips a
+resource (its route does not visit it) creates no transition there.
+
+### Load: setup counted in demand (chosen) vs report-only
+
+Setup is real demand on the resource (TOC: capacity versus *demand placed upon
+it*). The planning load is `run demand + setup demand`, and the bottleneck
+comparison and both utilization ratios use that total. `demand_minutes` and
+`scheduled_minutes` keep their ADR-001 meaning (run only); new
+`setup_demand_minutes` and `scheduled_setup_minutes` fields report setup
+separately. When no changeovers are present every setup field is zero and is
+omitted from JSON, so output is byte-identical to ADR-001.
+
+## 4. Line-balancing design options
+
+### Option A: exact SALBP-1 (branch-and-bound / ILP)
+
+Minimizes the station count provably. NP-hard; requires a solver or exponential
+search, adds a dependency or substantial complexity, and is not hand-verifiable
+for a reviewer. ADR-001 already excludes constraint-solver optimization from v1.
+
+### Option B: Ranked Positional Weight heuristic (chosen)
+
+Constructive, deterministic, polynomial, dependency-free, and hand-traceable.
+RPW does not guarantee the minimum station count (precedence and machine
+compatibility can force more stations than `ceil(sum(smv)/takt)`); the output
+reports both the theoretical minimum and the actual count so the gap is visible.
+This matches the project's deterministic-scheduler discipline and the review
+requirement that a reviewer reproduce the result independently.
+
+### Machine compatibility rule
+
+A station is one machine: all operations assigned to it share the
+`machine_type` of its first operation. An operation may join a station only if
+the machine matches, every predecessor sits in an earlier-or-same station
+(station index is non-decreasing along precedence), and the exact takt capacity
+holds. When no existing station qualifies, a new station opens.
+
+### Exact arithmetic
+
+SMV and shift lengths quantize to whole seconds at the boundary (the model's
+resolution, as in ADR-001). The takt is kept as an exact rational
+`numerator/denominator` seconds: a target-derived takt is `available_seconds /
+target` unrounded; an explicit takt quantizes to whole seconds. Every capacity
+comparison (`operation <= takt`, `station load + operation <= takt`) and the
+theoretical-minimum ceiling use integer cross-multiplication, never
+floating-point rounding. Reported minutes are exact rational values rendered as
+`f64` for display only.
+
+## 5. Decision
+
+Bobbin Works consumes sequence-dependent setup as an interval activity on every
+resource (Option B), counts it in demand, and reports it separately. It balances
+lines with deterministic RPW (Option B), exact integer-second arithmetic, and a
+one-machine-per-station compatibility rule. Both features are additive: no
+existing field, command, or test changes meaning.
+
+## 6. Invariants
+
+- A setup consumes exactly its `setup_seconds` of available time, split across
+  downtime and shift boundaries like run work; its segments never intersect
+  downtime or occupy a non-shift gap.
+- Setup precedes the new product's first run on that resource; a downstream
+  setup starts no earlier than the resource cursor and the preceding operation's
+  finish (precedence preserved).
+- An incomplete drum setup defers the whole product and every later product;
+  partial setup is never released (atomic, like an incomplete drum unit).
+- `scheduled_minutes + scheduled_setup_minutes <= available_minutes` when
+  shortfall is zero; the hand-traced fixture reconciles setup + run + downtime +
+  shift gap to the full shift span exactly.
+- Balance station index is non-decreasing along every precedence edge; a
+  predecessor always ranks before its successors (its positional weight strictly
+  exceeds theirs because SMV is positive).
+- `sum(station idle) = stations * bottleneck_cycle - sum(smv)`; efficiency is in
+  `[0, 1]`; balance delay is `100 * (1 - efficiency)`.
+- Determinism: repeated invocations on unchanged input produce identical JSON
+  (RPW tie-breaks: positional weight desc, then SMV desc, then id asc; bottleneck
+  tie-break: lowest station number).
+
+## 7. Failure handling
+
+Validation lives at the boundary (ADR-001 discipline). New typed codes:
+
+- `CyclicPrecedence`: the operation precedence graph has a cycle (including a
+  self-predecessor). Detected by Kahn's algorithm; the message lists the
+  involved operation ids in sorted order.
+- `InfeasibleBalance`: an operation's SMV exceeds the takt (no station can
+  complete it within one cycle), or a given `station_count` is smaller than the
+  assignment requires.
+
+Reused codes: `InvalidInput` (negative or non-finite setup/SMV/shift minutes,
+unknown product reference in strict mode, unknown predecessor, duplicate
+changeover pair or operation id, empty operations, both or neither of
+target/takt, zero target/shift/station count, empty machine_type);
+`ArithmeticOverflow` (a duration or demand sum exceeding the supported range).
+
+A JSON float literal that overflows `f64` (e.g. `1e999`) is rejected by the
+parser before resolution. A non-finite `f64` constructed programmatically is
+rejected by the boundary's finite check. Changeover `strict` defaults to true
+(unknown product references rejected); `strict: false` ignores entries with
+unknown products so a shared matrix can cover more products than one input
+orders.
+
+## 8. Worked acceptance examples
+
+### 8.1 Changeover spanning a shift boundary and downtime
+
+`examples/changeover.json`, site zone UTC (local == UTC). Mill, EARLY
+08:00–10:00 (120 min) and LATE 11:00–13:00 (120 min); downtime 09:00–09:30
+(30 min); A 30 min × 1, B 60 min × 1; sequence A, B; changeover A→B 120 min.
+
+Available = (120 − 30) + 120 = 210 min. Run demand = 90, setup demand = 120,
+total load 210 = available → Mill is the bottleneck, shortfall 0.
+
+Minute-by-minute:
+
+| Interval | Activity | Minutes |
+| --- | --- | --- |
+| 08:00–08:30 | A run | 30 |
+| 08:30–09:00 | setup A→B segment 1 | 30 |
+| 09:00–09:30 | downtime pause | (30) |
+| 09:30–10:00 | setup A→B segment 2 | 30 |
+| 10:00–11:00 | shift-gap pause | (60) |
+| 11:00–12:00 | setup A→B segment 3 | 60 |
+| 12:00–13:00 | B run | 60 |
+
+Setup = 30 + 30 + 60 = 120; run = 30 + 60 = 90; downtime 30 + gap 60. Reconcile:
+120 + 90 + 30 + 60 = 300 = 08:00→13:00 span. Scheduled work (90 + 120) exactly
+fills the 210 available minutes. Both units released, nothing deferred. The
+setup record carries three segments and `setup_minutes: 120`, separate from the
+run operations. `tests/changeover.rs::hand_traced_changeover_spans_downtime_and_shift_boundary`
+asserts every instant.
+
+### 8.2 Six-operation garment line balance
+
+`examples/balance.json`, Dress-101, 480-min shift, 400 units/day → takt
+480/400 = 1.2 min. Operations (id, SMV min, machine, predecessors):
+
+| id | SMV | machine | preds |
+| --- | --- | --- | --- |
+| a | 0.6 | overlock | — |
+| b | 1.0 | single-needle | a |
+| c | 0.8 | overlock | a |
+| d | 1.2 | overlock | b, c |
+| e | 0.6 | single-needle | d |
+| f | 0.4 | manual | e |
+
+Total SMV = 4.6 min. Theoretical minimum stations = ceil(4.6 / 1.2) = 4.
+
+Positional weights (own SMV + all transitive successors): a 4.6, b 3.2, c 3.0,
+d 2.2, e 1.0, f 0.4. Rank: a, b, c, d, e, f. RPW first-fit (takt 1.2, one machine
+per station, station index non-decreasing along precedence):
+
+- a → S1 (overlock, 0.6).
+- b: single-needle ≠ S1 → S2 (single-needle, 1.0).
+- c: S1 overlock but 0.6 + 0.8 = 1.4 > 1.2; S2 wrong machine → S3 (overlock, 0.8).
+- d: preds b@S2, c@S3 → station ≥ S3; S3 0.8 + 1.2 = 2.0 > 1.2 → S4 (overlock, 1.2).
+- e: pred d@S4 → station ≥ S4; S4 wrong machine → S5 (single-needle, 0.6).
+- f: pred e@S5 → station ≥ S5; S5 wrong machine → S6 (manual, 0.4).
+
+| Station | Machine | Ops | Cycle | Idle |
+| --- | --- | --- | --- | --- |
+| S1 | overlock | a | 0.6 | 0.6 |
+| S2 | single-needle | b | 1.0 | 0.2 |
+| S3 | overlock | c | 0.8 | 0.4 |
+| S4 | overlock | d | 1.2 | 0.0 |
+| S5 | single-needle | e | 0.6 | 0.6 |
+| S6 | manual | f | 0.4 | 0.8 |
+
+Bottleneck S4 (cycle 1.2). Efficiency = 4.6 / (6 × 1.2) = 4.6 / 7.2 = 0.6389
+(63.9%); balance delay 36.1%; idle sum 2.6 = 7.2 − 4.6. Theoretical max throughput
+= 480 / 1.2 = 400 units/shift. Actual stations (6) exceed the theoretical minimum
+(4) because precedence and machine compatibility fragment the line — the gap is
+reported, not hidden. `tests/balance.rs::analytical_six_operation_garment_dag`
+asserts every value.
+
+## 9. Compatibility
+
+- `ScheduleInput.changeovers` is optional (`#[serde(default)]`); absent → no
+  setup, byte-identical output. `from_style`/`to_style` are serde aliases for
+  `from_product`/`to_product` (the model's product is the garment style).
+- New output fields (`setup_demand_minutes`, `scheduled_setup_minutes`,
+  `ResourceTimeline.setups`) are skipped when zero/empty, so an unchanged
+  schedule serializes exactly as before. Existing fields keep their meaning.
+- `balance` is a new subcommand with its own input schema; it does not touch the
+  schedule surface. No dependency, license, or MSRV change.
+
+## 10. Tradeoffs accepted
+
+- RPW is a heuristic, not optimal: we accept a possibly larger station count in
+  exchange for determinism, no solver dependency, and hand-verifiability. The
+  theoretical minimum is reported alongside so the gap is explicit.
+- Setup quantizes fractional minutes to whole seconds at the boundary, matching
+  the model's second resolution; minute counters truncate only at the aggregate.
+- One machine type per station is a simplification of real mixed-machine
+  stations; it is the conservative, deterministic rule for v1.
+
+## 11. Sources read this session
+
+- W. B. Helgeson and D. P. Birnie (1961), Journal of Industrial Engineering
+  12(6), 394–398 (RPW technique and positional-weight definition).
+- A. Scholl and C. Becker (2006), EJOR 168(3), 666–693, DOI
+  10.1016/j.ejor.2004.07.022 (SALBP-1/2 taxonomy; exact vs heuristic procedures).
+- ADR-001 (this file) for the interval timeline, TOC bottleneck definition, and
+  boundary-validation discipline that both features extend.

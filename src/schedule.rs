@@ -82,10 +82,35 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// One sequence-dependent setup consumed on a resource between two products.
+/// Like a run operation, a setup may split into several segments across
+/// downtime or a shift boundary. Setup minutes are reported separately from
+/// run minutes and from downtime.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupRecord {
+    pub from_product: String,
+    pub to_product: String,
+    pub segments: Vec<Interval>,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    /// Working setup minutes (aggregate truncation, like other counters).
+    pub setup_minutes: i64,
+    /// True when the setup finishes past the resource's nominal shift end
+    /// (downstream tail absorbed by slack capacity).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tail: bool,
+    /// Minutes of setup the horizon could not place inside the calendar.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spillover_minutes: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceTimeline {
     pub resource: String,
     pub operations: Vec<OperationRecord>,
+    /// Setups consumed on this resource, in consumption order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setups: Vec<SetupRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,8 +169,20 @@ struct ConsumeResult {
 /// each one. Capacity sums the same exact instants, so a zero shortfall always
 /// means the work fits. Minute counters truncate only at the aggregate.
 fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> ConsumeResult {
+    consume_impl(available, start, i128::from(minutes) * 60)
+}
+
+/// Schedule an exact number of seconds (setup time) through the same engine.
+fn consume_seconds(available: &[Interval], start: DateTime<Utc>, seconds: i64) -> ConsumeResult {
+    consume_impl(available, start, i128::from(seconds))
+}
+
+fn consume_impl(
+    available: &[Interval],
+    start: DateTime<Utc>,
+    mut remaining_secs: i128,
+) -> ConsumeResult {
     let mut segments = Vec::new();
-    let mut remaining_secs = i128::from(minutes) * 60;
     let mut cursor = start;
     for av in available {
         if av.end <= cursor {
@@ -177,6 +214,55 @@ fn consume(available: &[Interval], start: DateTime<Utc>, minutes: i64) -> Consum
     }
 }
 
+/// Extend a partially consumed activity (run or setup) with a tail past the
+/// calendar. The tail starts no earlier than the resource's final shift end,
+/// after all declared downtime, and never before the activity's cursor
+/// (`res.next` keeps precedence). Returns the spillover minutes, truncated at
+/// the aggregate like every other minute counter.
+fn place_tail(
+    res: &mut ConsumeResult,
+    shift_end: Option<DateTime<Utc>>,
+    resource: &str,
+) -> Result<i64, BobbinError> {
+    let remaining_secs = res.remaining_seconds;
+    let mut tail_start = res.next;
+    if let Some(se) = shift_end {
+        if tail_start < se {
+            tail_start = se;
+        }
+    }
+    let delta = i64::try_from(remaining_secs)
+        .ok()
+        .and_then(Duration::try_seconds)
+        .ok_or_else(|| {
+            BobbinError::new(
+                ErrorCode::ArithmeticOverflow,
+                format!(
+                    "downstream work of {} minutes on '{}' exceeds the supported duration range",
+                    remaining_secs / 60,
+                    resource
+                ),
+            )
+            .resource(resource)
+        })?;
+    let tail_end = tail_start.checked_add_signed(delta).ok_or_else(|| {
+        BobbinError::new(
+            ErrorCode::ArithmeticOverflow,
+            format!(
+                "downstream tail on '{}' extends beyond the supported time range",
+                resource
+            ),
+        )
+        .resource(resource)
+    })?;
+    res.segments.push(Interval {
+        start: tail_start,
+        end: tail_end,
+    });
+    res.next = tail_end;
+    Ok(delta.num_minutes())
+}
+
 /// The drum (bottleneck) resource, or the first route step of the first product
 /// when every resource has protective capacity.
 fn drum_resource(resolved: &Resolved, bottleneck: &Option<String>) -> String {
@@ -200,7 +286,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         .map(|b| {
             rows.iter()
                 .find(|r| &r.resource == b)
-                .map(|r| r.demand_minutes - r.available_minutes)
+                .map(|r| r.demand_minutes + r.setup_demand_minutes - r.available_minutes)
                 .unwrap_or(0)
         })
         .unwrap_or(0);
@@ -235,12 +321,56 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     // --- Drum schedule ---
     let mut cursor = horizon_start;
     let mut drum_ops: Vec<OperationRecord> = Vec::new();
+    let mut drum_setups: Vec<SetupRecord> = Vec::new();
     let mut released_units: Vec<(String, u64, DateTime<Utc>)> = Vec::new(); // (product, unit, finish)
     let mut deferred: BTreeMap<String, u64> = BTreeMap::new();
+    let mut last_drum_product: Option<String> = None;
+
+    // Defer the current product's remaining quantity and every later product.
+    let defer_from = |deferred: &mut BTreeMap<String, u64>, product: &str, remaining: u64| {
+        deferred.insert(product.to_owned(), remaining);
+        for later in resolved
+            .sequence
+            .iter()
+            .skip_while(|p| *p != product)
+            .skip(1)
+        {
+            deferred.insert(later.clone(), *resolved.orders.get(later).unwrap_or(&0));
+        }
+    };
 
     'outer: for product in &resolved.sequence {
         let qty = *resolved.orders.get(product).unwrap_or(&0);
         let unit_min = resolved.products[product].route[0].minutes as i64;
+
+        // A product transition consumes its setup before the new product's
+        // first unit. The first product on the drum needs no setup.
+        if let Some(prev) = &last_drum_product {
+            let setup_secs = resolved.changeovers.setup_seconds(prev, product);
+            if setup_secs > 0 {
+                let res = consume_seconds(&drum_available, cursor, setup_secs);
+                if res.remaining_seconds > 0 {
+                    // Setup is a precondition of the run: an incomplete setup
+                    // defers the whole product and everything after it.
+                    defer_from(&mut deferred, product, qty);
+                    break 'outer;
+                }
+                let start = res.segments[0].start;
+                let end = res.segments.last().unwrap().end;
+                drum_setups.push(SetupRecord {
+                    from_product: prev.clone(),
+                    to_product: product.clone(),
+                    setup_minutes: total_minutes(&res.segments),
+                    segments: res.segments,
+                    start,
+                    end,
+                    tail: false,
+                    spillover_minutes: 0,
+                });
+                cursor = res.next;
+            }
+        }
+
         let mut scheduled_qty: u64 = 0;
         for unit in 1..=qty {
             let res = consume(&drum_available, cursor, unit_min);
@@ -261,26 +391,22 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                 scheduled_qty += 1;
             } else {
                 // Unit is atomic: a partially schedulable unit is deferred whole.
-                deferred.insert(product.clone(), qty - scheduled_qty);
-                for later in resolved
-                    .sequence
-                    .iter()
-                    .skip_while(|p| *p != product)
-                    .skip(1)
-                {
-                    deferred.insert(later.clone(), *resolved.orders.get(later).unwrap_or(&0));
-                }
+                defer_from(&mut deferred, product, qty - scheduled_qty);
                 break 'outer;
             }
         }
+        last_drum_product = Some(product.clone());
     }
 
     // --- Downstream timeline (unit transfer, precedence) ---
     //
     // Each operation uses its resource's available intervals. Work beyond the
-    // horizon is labeled as a tail.
+    // horizon is labeled as a tail. A resource that switches products consumes
+    // its setup first, through the same interval engine.
     let mut downstream: BTreeMap<String, Vec<OperationRecord>> = BTreeMap::new();
+    let mut downstream_setups: BTreeMap<String, Vec<SetupRecord>> = BTreeMap::new();
     let mut cursors: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    let mut last_product_by_resource: BTreeMap<String, String> = BTreeMap::new();
     // The last actual shift end per resource. A tail must start no earlier
     // than this instant; declared downtime is contained inside shifts, so the
     // shift end also dominates every downtime end.
@@ -296,6 +422,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
     for r in &resolved.resources {
         if *r != drum {
             downstream.insert(r.clone(), Vec::new());
+            downstream_setups.insert(r.clone(), Vec::new());
         }
     }
     for (product, unit, drum_finish) in &released_units {
@@ -305,54 +432,53 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                 .get(&step.resource)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            let start = cursors
+            let shift_end = shift_end_by_resource.get(&step.resource).copied();
+            let mut start = cursors
                 .get(&step.resource)
                 .map(|c| (*c).max(prev_finish))
                 .unwrap_or(prev_finish);
+
+            // Setup when this resource switches from another product. The
+            // first product on the resource needs no setup.
+            if let Some(prev) = last_product_by_resource.get(&step.resource) {
+                if prev != product {
+                    let setup_secs = resolved.changeovers.setup_seconds(prev, product);
+                    if setup_secs > 0 {
+                        let mut sres = consume_seconds(avail, start, setup_secs);
+                        let setup_tail = sres.remaining_seconds > 0;
+                        let setup_spillover = if setup_tail {
+                            place_tail(&mut sres, shift_end, &step.resource)?
+                        } else {
+                            0
+                        };
+                        let setup_start =
+                            sres.segments.first().map(|s| s.start).unwrap_or(sres.next);
+                        let setup_end = sres.next;
+                        downstream_setups
+                            .get_mut(&step.resource)
+                            .expect("downstream resource initialized")
+                            .push(SetupRecord {
+                                from_product: prev.clone(),
+                                to_product: product.clone(),
+                                setup_minutes: total_minutes(&sres.segments),
+                                segments: sres.segments,
+                                start: setup_start,
+                                end: setup_end,
+                                tail: setup_tail,
+                                spillover_minutes: setup_spillover,
+                            });
+                        start = setup_end;
+                    }
+                }
+            }
+
             let unit_min = step.minutes as i64;
             let mut res = consume(avail, start, unit_min);
             let tail = res.remaining_seconds > 0;
-            let shift_end = shift_end_by_resource.get(&step.resource).copied();
             let spillover_minutes = if tail {
                 // Exact remaining work; the consumed part plus the tail sum to
                 // the unit's full duration even across a sub-minute boundary.
-                let remaining_secs = res.remaining_seconds;
-                // A tail runs past the calendar: it starts at the resource's
-                // actual shift end, after all declared downtime, and never
-                // before the preceding operation finishes (`res.next` keeps
-                // precedence). It must not land inside downtime.
-                let mut tail_start = res.next;
-                if let Some(se) = shift_end {
-                    if tail_start < se {
-                        tail_start = se;
-                    }
-                }
-                let delta = i64::try_from(remaining_secs).ok().and_then(Duration::try_seconds).ok_or_else(|| {
-                    BobbinError::new(
-                        ErrorCode::ArithmeticOverflow,
-                        format!(
-                            "downstream work of {} minutes on '{}' exceeds the supported duration range",
-                            remaining_secs / 60, step.resource
-                        ),
-                    )
-                    .resource(&step.resource)
-                })?;
-                let tail_end = tail_start.checked_add_signed(delta).ok_or_else(|| {
-                    BobbinError::new(
-                        ErrorCode::ArithmeticOverflow,
-                        format!(
-                            "downstream tail on '{}' extends beyond the supported time range",
-                            step.resource
-                        ),
-                    )
-                    .resource(&step.resource)
-                })?;
-                res.segments.push(Interval {
-                    start: tail_start,
-                    end: tail_end,
-                });
-                res.next = tail_end;
-                delta.num_minutes()
+                place_tail(&mut res, shift_end, &step.resource)?
             } else {
                 0
             };
@@ -371,28 +497,42 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
                     spillover_minutes,
                 });
             cursors.insert(step.resource.clone(), op_end);
+            last_product_by_resource.insert(step.resource.clone(), product.clone());
             prev_finish = op_end;
         }
     }
 
     // --- Scheduled minutes and actual utilization ---
     let mut scheduled_by_resource: BTreeMap<String, i64> = BTreeMap::new();
+    let mut scheduled_setup_by_resource: BTreeMap<String, i64> = BTreeMap::new();
     for r in &resolved.resources {
         scheduled_by_resource.insert(r.clone(), 0);
+        scheduled_setup_by_resource.insert(r.clone(), 0);
     }
     for op in &drum_ops {
         *scheduled_by_resource.get_mut(&drum).unwrap() += total_minutes(&op.segments);
+    }
+    for s in &drum_setups {
+        *scheduled_setup_by_resource.get_mut(&drum).unwrap() += total_minutes(&s.segments);
     }
     for (r, ops) in &downstream {
         let sum: i64 = ops.iter().map(|o| total_minutes(&o.segments)).sum();
         *scheduled_by_resource.get_mut(r).unwrap() += sum;
     }
+    for (r, setups) in &downstream_setups {
+        let sum: i64 = setups.iter().map(|s| total_minutes(&s.segments)).sum();
+        *scheduled_setup_by_resource.get_mut(r).unwrap() += sum;
+    }
 
     let mut rows = rows;
     for row in rows.iter_mut() {
         row.scheduled_minutes = *scheduled_by_resource.get(&row.resource).unwrap_or(&0);
+        row.scheduled_setup_minutes = *scheduled_setup_by_resource.get(&row.resource).unwrap_or(&0);
         row.actual_utilization = if row.available_minutes > 0 {
-            Some(row.scheduled_minutes as f64 / row.available_minutes as f64)
+            Some(
+                (row.scheduled_minutes + row.scheduled_setup_minutes) as f64
+                    / row.available_minutes as f64,
+            )
         } else {
             None
         };
@@ -465,9 +605,13 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
 
     let downstream_timelines: Vec<ResourceTimeline> = downstream
         .into_iter()
-        .map(|(r, ops)| ResourceTimeline {
-            resource: r,
-            operations: ops,
+        .map(|(r, ops)| {
+            let setups = downstream_setups.remove(&r).unwrap_or_default();
+            ResourceTimeline {
+                resource: r,
+                operations: ops,
+                setups,
+            }
         })
         .collect();
 
@@ -489,6 +633,7 @@ pub fn schedule(resolved: &Resolved) -> Result<ScheduleOutput, BobbinError> {
         drum: ResourceTimeline {
             resource: drum,
             operations: drum_ops,
+            setups: drum_setups,
         },
         downstream: downstream_timelines,
         released,

@@ -86,7 +86,23 @@ pub fn human(output: &ScheduleOutput) -> String {
     }
     s.push('\n');
 
-    s.push_str("Utilization (demand / available | actual / available)\n");
+    let any_setup_demand = output.capacity.iter().any(|r| r.setup_demand_minutes > 0);
+    if any_setup_demand {
+        s.push_str("Setup (changeover demand)\n");
+        for r in &output.capacity {
+            s.push_str(&format!(
+                "  {:12} {:>5} min\n",
+                r.resource, r.setup_demand_minutes
+            ));
+        }
+        s.push('\n');
+    }
+
+    if any_setup_demand {
+        s.push_str("Utilization ((demand + setup) / available | actual / available)\n");
+    } else {
+        s.push_str("Utilization (demand / available | actual / available)\n");
+    }
     for r in &output.capacity {
         let mark = if r.is_bottleneck {
             "  <-- bottleneck"
@@ -164,6 +180,64 @@ pub fn human(output: &ScheduleOutput) -> String {
     }
     s.push('\n');
 
+    // Changeovers (setup), listed per resource in consumption order. Only
+    // rendered when setup was actually consumed.
+    let mut all_setups: Vec<(&str, &crate::schedule::SetupRecord)> = Vec::new();
+    for setup in &output.drum.setups {
+        all_setups.push((output.drum.resource.as_str(), setup));
+    }
+    for t in &output.downstream {
+        for setup in &t.setups {
+            all_setups.push((t.resource.as_str(), setup));
+        }
+    }
+    if !all_setups.is_empty() {
+        s.push_str("Changeovers (setup)\n");
+        for (resource, setup) in &all_setups {
+            let mut pauses = Vec::new();
+            let mut prev_end: Option<DateTime<Utc>> = None;
+            for seg in &setup.segments {
+                if let Some(pe) = prev_end {
+                    if pe < seg.start {
+                        pauses.push((pe, seg.start));
+                    }
+                }
+                prev_end = Some(seg.end);
+            }
+            let pause_str = if pauses.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  (pause {})",
+                    pauses
+                        .iter()
+                        .map(|(a, b)| {
+                            format!("{}-{}", local_time(&zone, *a), local_time(&zone, *b))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let tail_note = if setup.tail {
+                format!("  ({} min past shift end)", setup.spillover_minutes)
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(
+                "  {:12} {} -> {}  {:>4} min  {} -> {}{}{}\n",
+                resource,
+                setup.from_product,
+                setup.to_product,
+                setup.setup_minutes,
+                local_time(&zone, setup.start),
+                local_time(&zone, setup.end),
+                pause_str,
+                tail_note
+            ));
+        }
+        s.push('\n');
+    }
+
     s.push_str("Rope release\n");
     for r in &output.released {
         s.push_str(&format!(
@@ -202,11 +276,17 @@ pub fn human(output: &ScheduleOutput) -> String {
         let avail = row.map(|r| r.available_minutes).unwrap_or(0);
         let demand = row.map(|r| r.demand_minutes).unwrap_or(0);
         let scheduled = row.map(|r| r.scheduled_minutes).unwrap_or(0);
-        let fits_demand = demand <= avail;
+        let scheduled_setup = row.map(|r| r.scheduled_setup_minutes).unwrap_or(0);
+        let fits_demand = demand + row.map(|r| r.setup_demand_minutes).unwrap_or(0) <= avail;
         let fit = if fits_demand {
             "fits (not a constraint)"
         } else {
             "constrained"
+        };
+        let setup_note = if scheduled_setup > 0 {
+            format!("  setup {:>3} min", scheduled_setup)
+        } else {
+            String::new()
         };
         let tail = t.operations.iter().filter(|o| o.tail).count();
         let tail_note = if tail > 0 {
@@ -221,8 +301,8 @@ pub fn human(output: &ScheduleOutput) -> String {
             String::new()
         };
         s.push_str(&format!(
-            "  {:12} demand {:>5} min  scheduled {:>5} min  available {:>5} min  {}{}{}\n",
-            t.resource, demand, scheduled, avail, fit, tail_note, paused_note
+            "  {:12} demand {:>5} min  scheduled {:>5} min{}  available {:>5} min  {}{}{}\n",
+            t.resource, demand, scheduled, setup_note, avail, fit, tail_note, paused_note
         ));
     }
     s.push('\n');
@@ -234,5 +314,68 @@ pub fn human(output: &ScheduleOutput) -> String {
 
 /// Render the machine-readable JSON report.
 pub fn json(output: &ScheduleOutput) -> String {
+    serde_json::to_string_pretty(output).expect("serialization cannot fail for owned data")
+}
+
+/// Render a human-readable line-balance report.
+pub fn balance_human(output: &crate::balance::BalanceOutput) -> String {
+    let mut s = String::new();
+    s.push_str("Bobbin Works line balance\n");
+    if let Some(style) = &output.style {
+        s.push_str(&format!("Style: {}\n", style));
+    }
+    match output.target_daily_output {
+        Some(target) => s.push_str(&format!(
+            "Shift: {} min    Target: {} units/day\n",
+            output.available_shift_minutes, target
+        )),
+        None => s.push_str(&format!(
+            "Shift: {} min    Takt: explicit\n",
+            output.available_shift_minutes
+        )),
+    }
+    s.push_str(&format!("Takt time: {:.3} min\n", output.takt_time_minutes));
+    s.push_str(&format!("Total SMV: {:.3} min\n", output.total_smv_minutes));
+    s.push_str(&format!(
+        "Theoretical minimum stations: {}\n",
+        output.theoretical_min_stations
+    ));
+    s.push_str(&format!("Stations used: {}\n\n", output.station_count));
+
+    s.push_str("  Station  Machine          Cycle (min)  Idle (min)  Operations\n");
+    for st in &output.stations {
+        s.push_str(&format!(
+            "  {:7}  {:15}  {:>11.3}  {:>10.3}  {}\n",
+            st.id,
+            st.machine_type,
+            st.cycle_time_minutes,
+            st.idle_time_minutes,
+            st.operations.join(", ")
+        ));
+    }
+    s.push('\n');
+
+    s.push_str(&format!(
+        "Bottleneck station: {} (cycle {:.3} min)\n",
+        output.bottleneck_station, output.bottleneck_cycle_time_minutes
+    ));
+    s.push_str(&format!(
+        "Line balance efficiency: {:.1}%\n",
+        output.line_balance_efficiency * 100.0
+    ));
+    s.push_str(&format!(
+        "Balance delay: {:.1}%\n",
+        output.balance_delay_percent
+    ));
+    s.push_str(&format!(
+        "Theoretical max throughput: {:.1} units per {} min shift\n",
+        output.theoretical_max_throughput_per_shift, output.available_shift_minutes
+    ));
+
+    s
+}
+
+/// Render the machine-readable JSON line-balance report.
+pub fn balance_json(output: &crate::balance::BalanceOutput) -> String {
     serde_json::to_string_pretty(output).expect("serialization cannot fail for owned data")
 }
